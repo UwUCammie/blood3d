@@ -125,6 +125,10 @@ pub fn flash_sdpa_bf16_hd128(q_ptr: u64, k_ptr: u64, v_ptr: u64, o_ptr: u64, b: 
     let flags: i32 = (if is_causal { 1i32 } else { 0i32 }) | (if kv_bcast_b0 { 2i32 } else { 0i32 })
     chk(pf_cuda.CudaApi.rocmk_flash_sdpa_bf16_hd128(q_ptr, k_ptr, v_ptr, o_ptr, 0u64, b, hq, hkv, sq, sk, qs, ks, vs, os, flags, valid_k_len, scale, stream))?
 }
+pub fn flash_sdpa_exact_bf16_hd128(q_ptr: u64, k_ptr: u64, v_ptr: u64, o_ptr: u64, b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, qs: i32, ks: i32, vs: i32, os: i32, is_causal: bool, kv_bcast_b0: bool, valid_k_len: i32, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    let flags: i32 = 4i32 | (if is_causal { 1i32 } else { 0i32 }) | (if kv_bcast_b0 { 2i32 } else { 0i32 })
+    chk(pf_cuda.CudaApi.rocmk_flash_sdpa_bf16_hd128(q_ptr, k_ptr, v_ptr, o_ptr, 0u64, b, hq, hkv, sq, sk, qs, ks, vs, os, flags, valid_k_len, scale, stream))?
+}
 pub fn lse_merge_2way_bf16(oa: pf_cuda.GpuSlice, ob: pf_cuda.GpuSlice, la: pf_cuda.GpuSlice, lb: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, m: i32, d: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
     chk(pf_cuda.CudaApi.rocmk_lse_merge_2way_bf16(oa.ptr, ob.ptr, la.ptr, lb.ptr, out.ptr, m, d, stream))?
 }

@@ -51,12 +51,12 @@ Full 4-view `1024×1024` character → `180K` watertight tris + `4K` PBR Albedo 
 
 | Metric | Baseline Pure-Blood v1 | Optimized Pure-Blood v2 (`amd-rdna3-gfx1100`) | Improvement |
 |---|---:|---:|---:|
-| **End-to-End Total Time** | `186.54 s` | **`90.49 s`** | **`2.06× faster`** |
-| **UltraTex 4K PBR Total** | `158.87 s` | **`65.44 s`** | **`2.43× faster`** |
-| Albedo Diffusion (`1024px`) | `82.30 s` | **`33.64 s`** | **`2.45× faster`** |
-| Metallic/Roughness Diffusion | `51.58 s` | **`8.80 s`** | **`5.86× faster`** |
+| **End-to-End Total Time** | `186.54 s` | **`94.57 s`** | **`1.97× faster`** (`512³` remesh + exact BF16 geometry) |
+| **UltraTex 4K PBR Total** | `158.87 s` | **`67.57 s`** | **`2.35× faster`** |
+| Albedo Diffusion (`1024px`) | `82.30 s` | **`33.93 s`** | **`2.43× faster`** |
+| Metallic/Roughness Diffusion | `51.58 s` | **`9.17 s`** | **`5.62× faster`** |
 | Attention Kernel (`32×16K×128`) | `151.04 ms` (BF16) | **`66.51 ms`** (Wave32 INT8 WMMA) | **`2.27× faster`** (`cos_sim=0.999971`) |
-| Peak System VRAM | `20,101 MB` (`0.35 GB` free) | **`17,052 MB`** (**`3.33 GB` free buffer**) | **`-3.05 GB` VRAM, zero desktop stutter** |
+| Peak System VRAM | `20,101 MB` (`0.35 GB` free) | **`17,299 MB`** (**`3.09 GB` free buffer**) | **`-2.80 GB` VRAM, zero desktop stutter** |
 | Warm Daemon RAM | `1,132.7 MB` (Python) | **`2.43 MB`** (Pure Blood) | **`253× less RAM`** |
 
 ---

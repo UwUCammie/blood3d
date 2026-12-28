@@ -1200,10 +1200,10 @@ __global__ void k_sage_i8_v3_br128(
     int half = lane >> 4;   // 0..1
     int32_t q_base = (int32_t)blockIdx.y * 128 + warp * 16;
 
-    // Bank-conflict-free LDS layout: XOR-swizzled sK/sV (16B chunks) + 68B-strided sP (gcd(17,32)=1)!
+    // Bank-conflict-free 16B-aligned LDS layout: XOR-swizzled sK/sV + 80B-strided sP (80%16==0, 20 banks)!
     __shared__ alignas(16) int8_t sK[64][128];
     __shared__ alignas(16) int8_t sV[128][64];
-    __shared__ alignas(16) int8_t sP[128][68];
+    __shared__ alignas(16) int8_t sP[128][80];
     __shared__ float sKsc[64];
     __shared__ float sVsc[128];
 
@@ -1324,8 +1324,8 @@ __global__ void k_sage_i8_v3_br128(
             sP[prow][2 * 16 + sub] = (int8_t)__float2int_rn(p2 * 127.0f);
             sP[prow][3 * 16 + sub] = (int8_t)__float2int_rn(p3 * 127.0f);
         }
-        // Wave32 executes in lockstep; each warp only reads its own sP[warp*16..warp*16+15]
-        asm volatile("" ::: "memory");
+        // Ensure all ds_write_b8 stores to sP complete before ds_load_b128 reads
+        __syncthreads();
 
         // P @ V via Wave32 INT8 WMMA (zero bank conflicts + zero VGPR scratch!)
         wmma_i8x16 pa[4];
@@ -2313,9 +2313,10 @@ int32_t rocmk_flash_sdpa_bf16_hd128(
     if (b <= 0 || hq <= 0 || sq <= 0 || sk <= 0) return 0;
     hipStream_t st_hip = (hipStream_t)(uintptr_t)stream;
 
-    // Fast path: Native RDNA 3 Wave32 FULL-INT8 WMMA SageAttention (2.22x faster, cos_sim = 0.999971)!
-    // Set BLOOD3D_DEBUG_FLAGS=2 to force exact BF16 FlashSDPA for A/B testing.
-    if (lse == 0u && (flags & 3) == 0 && sq >= 256 && sk >= 256 &&
+    // Fast path: Native RDNA 3 Wave32 FULL-INT8 WMMA SageAttention (2.22x faster, cos_sim = 0.99997)!
+    // flags bit 2 (4) forces exact BF16 FlashSDPA (used by Pixal3D 3D sparse-voxel geometry).
+    // Set BLOOD3D_DEBUG_FLAGS=2 to force exact BF16 FlashSDPA globally for A/B testing.
+    if (lse == 0u && (flags & 7) == 0 && sq >= 256 && sk >= 256 &&
         (valid_k_len <= 0 || valid_k_len >= sk) && (g_debug_flags & 2) == 0) {
         int32_t sk_pad = ((sk + 63) / 64) * 64;
         int32_t n_ktiles = sk_pad >> 6;

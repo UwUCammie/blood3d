@@ -51,7 +51,7 @@ pub fn profile_amd_rdna3_gfx1100() -> GpuOptimizationProfile {
         use_int8_sage_attn: true,
         use_convrot256_i8: true,
         use_fbcache: true,
-        fbcache_albedo_thresh: 0.205f32,
+        fbcache_albedo_thresh: 0.155f32,
         fbcache_mr_thresh: 0.28f32,
         fbcache_max_consec_skips: 1i32,
         dual_res_mr_cap: 640i32,

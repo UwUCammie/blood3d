@@ -317,7 +317,7 @@ pub fn pixal3d_forward_step(
         try { pf_kernels.adaln_bf16(x, sc_msa, sh_msa, h_nrm, n_tok, P3_D, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
         p3_run_linear(blk.self_qkv, h_nrm, qkv, 0u64, 0u64, n_tok, q_i8, row_sc, stream)?
         try { pf_kernels.mh_qk_rmsnorm_rope_bf16(qkv.ptr, qkv.ptr + d_b, blk.self_q_norm.ptr, blk.self_k_norm.ptr, cos_3d.ptr, sin_3d.ptr, n_tok, n_tok, P3_HEADS, P3_HD, 3i32 * P3_D, 3i32 * P3_D, true, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
-        try { pf_kernels.flash_sdpa_bf16_hd128(qkv.ptr, qkv.ptr + d_b, qkv.ptr + 2u64 * d_b, ao.ptr, 1i32, P3_HEADS, P3_HEADS, n_tok, n_tok, 3i32 * P3_D, 3i32 * P3_D, 3i32 * P3_D, P3_D, false, false, n_tok, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.flash_sdpa_exact_bf16_hd128(qkv.ptr, qkv.ptr + d_b, qkv.ptr + 2u64 * d_b, ao.ptr, 1i32, P3_HEADS, P3_HEADS, n_tok, n_tok, 3i32 * P3_D, 3i32 * P3_D, 3i32 * P3_D, P3_D, false, false, n_tok, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
         p3_run_linear(blk.self_out, ao, x, x.ptr, gt_msa, n_tok, q_i8, row_sc, stream)?
 
         // (b) ProjectCross-Attention: norm2(affine) -> cross_q/kv -> MultiHeadRMSNorm -> WMMA FlashAttn2 -> cross_out + proj_linear(proj) + res
@@ -326,7 +326,7 @@ pub fn pixal3d_forward_step(
         p3_run_linear(blk.cross_q, h_nrm, q_sl, 0u64, 0u64, n_tok, q_i8, row_sc, stream)?
         p3_run_linear(blk.cross_kv, global_ctx_bf16, kv_ctx, 0u64, 0u64, n_ctx, q_i8, row_sc, stream)?
         try { pf_kernels.mh_qk_rmsnorm_rope_bf16(q_sl.ptr, kv_ctx.ptr, blk.cross_q_norm.ptr, blk.cross_k_norm.ptr, 0u64, 0u64, n_tok, n_ctx, P3_HEADS, P3_HD, P3_D, 2i32 * P3_D, false, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
-        try { pf_kernels.flash_sdpa_bf16_hd128(q_sl.ptr, kv_ctx.ptr, kv_ctx.ptr + d_b, ao.ptr, 1i32, P3_HEADS, P3_HEADS, n_tok, n_ctx, P3_D, 2i32 * P3_D, 2i32 * P3_D, P3_D, false, false, n_ctx, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.flash_sdpa_exact_bf16_hd128(q_sl.ptr, kv_ctx.ptr, kv_ctx.ptr + d_b, ao.ptr, 1i32, P3_HEADS, P3_HEADS, n_tok, n_ctx, P3_D, 2i32 * P3_D, 2i32 * P3_D, P3_D, false, false, n_ctx, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
         p3_run_linear(blk.cross_out, ao, x, x.ptr, 0u64, n_tok, q_i8, row_sc, stream)?
         p3_run_linear(blk.proj_lin, proj_feats_bf16, proj_o, x.ptr, 0u64, n_tok, q_i8, row_sc, stream)?
         try { pf_cuda.copy_d2d_async(x.ptr, proj_o.ptr, nt * d_b)? } catch { e => fail .Cuda(move e) }

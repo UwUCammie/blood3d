@@ -86,9 +86,8 @@ pub fn prepare_textured_mesh(
         fail .InvalidConfig("empty input mesh")
     }
 
-    // 1. Wave32 HIP 448^3 Crisp Watertight Solid Remesh (0 boundary holes, 0 non-manifold edges, 0 flipped faces!)
-    //    ~1.2 s on RX 7900 XT, ~1.0 GB peak VRAM (freed immediately inside kernel!).
-    //    Uses 1-pass SDF smoothing so anime hair strands, cloth creases, fur tufts & laces stay razor-crisp!
+    // 1. Wave32 HIP 512^3 Ultra-Crisp Watertight Solid Remesh (0 boundary holes, 0 non-manifold edges, 0 flipped faces!)
+    //    Uses tight 1.85-voxel pinhole seal (~6mm) so anime hair bangs, eyelids, strands & fingers NEVER bridge together!
     let max_sr_v: i32 = 2_400_000i32
     let max_sr_f: i32 = 4_800_000i32
     let sr_v: Vec<f32> = Vec.with_capacity(max_sr_v.to_u64() * 3u64)
@@ -101,7 +100,7 @@ pub fn prepare_textured_mesh(
         pf_kernels.solid_remesh_mt(
             raw.verts.view_of(), raw.faces.view_of(),
             nv0.to_i32(), nf0.to_i32(),
-            448i32, 3.20f32, 1i32,
+            512i32, 1.85f32, 1i32,
             mut sr_v.items.slice_mut(0u64, max_sr_v.to_u64() * 3u64),
             mut sr_f.items.slice_mut(0u64, max_sr_f.to_u64() * 3u64),
             max_sr_v, max_sr_f,
