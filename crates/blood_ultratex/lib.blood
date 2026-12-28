@@ -67,4 +67,5 @@ pub struct UltraTexBenchStats {
     pub peak_vram_mb: f64,
     pub out_tris: u64,
     pub out_verts: u64,
+    pub preview_png_path: str,
 }

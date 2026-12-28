@@ -266,6 +266,124 @@ priv fn save_debug_png(path: str, rgb: [u8], w: i32, h: i32) needs { std.sys.Fs 
     try { std.sys.Fs.write(path, png)? } catch { std.sys.IoError { .. } => fail .Io("failed writing debug png: ${path}") }
 }
 
+/// Derives `<stem>_preview.png` beside `<out_glb_path>` (e.g. `hero.glb` -> `hero_preview.png`).
+priv fn derive_preview_png_path(out_glb_path: str) -> str {
+    if out_glb_path.ends_with(".glb") && out_glb_path.len() > 4u64 {
+        let stem = out_glb_path[0u64..(out_glb_path.len() - 4u64)]
+        "${stem}_preview.png"
+    } else {
+        "${out_glb_path}_preview.png"
+    }
+}
+
+/// Composites a clean 100% Pure-Blood 2x2 Dark-Grey Studio 4-Angle Shaded Preview Sheet
+/// (Front | Right | Back | Left) directly from the baked Albedo views, world normals, and
+/// exact mesh silhouette masks so EVERY `blood3d native-3d` run outputs a ready-to-embed
+/// preview PNG even without Blender/Baku!
+priv fn save_studio_preview_sheet_4view(
+    out_path: str,
+    alb_views: [Vec<u8>],
+    norm_views: [Vec<u8>],
+    mask_views: [Vec<u8>],
+    vr: i32,
+) needs { std.sys.Fs } fails { UltraTexError } {
+    if alb_views.len() < 4u64 || norm_views.len() < 4u64 || mask_views.len() < 4u64 || vr <= 0i32 {
+        return ()
+    }
+    let tile: i32 = 512i32
+    let gap: i32 = 8i32
+    let out_w: i32 = tile * 2i32 + gap
+    let out_h: i32 = tile * 2i32 + gap
+    let n_out = (out_w * out_h).to_u64()
+    let img: Vec<u8> = Vec.with_capacity(n_out * 3u64)
+    for _ in 0u64..n_out {
+        // Dark separator border (#15171b)
+        img.push(21u8); img.push(23u8); img.push(27u8)
+    }
+
+    // Tile order: (0,0)=Front(v0), (0,1)=Right(v1), (1,0)=Back(v2), (1,1)=Left(v3)
+    let tile_vi: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+    let tile_ox: [i32; 4] = [0i32, tile + gap, 0i32, tile + gap]
+    let tile_oy: [i32; 4] = [0i32, 0i32, tile + gap, tile + gap]
+
+    for ti in 0u64..4u64 {
+        let vi = tile_vi[ti]
+        let ox = tile_ox[ti]
+        let oy = tile_oy[ti]
+        let alb: view Vec<u8> = alb_views[vi]
+        let nrm: view Vec<u8> = norm_views[vi]
+        let msk: view Vec<u8> = mask_views[vi]
+
+        // Soft studio key direction per view (slightly above and front-right of each camera)
+        let (lx, ly, lz): (f32, f32, f32) = if vi == 0u64 { (0.32f32, 0.42f32, 0.85f32) }
+            else if vi == 1u64 { (0.85f32, 0.42f32, 0.32f32) }
+            else if vi == 2u64 { (-0.32f32, 0.42f32, -0.85f32) }
+            else { (-0.85f32, 0.42f32, -0.32f32) }
+
+        for ty in 0i32..tile {
+            let sy0 = ((ty * vr) / tile)
+            let sy1 = if sy0 + 1i32 < vr { sy0 + 1i32 } else { sy0 }
+            // Subtle dark-grey studio vertical vignette (#2b2e35 top -> #22242a bottom)
+            let vf = ty.to_f32() / tile.to_f32()
+            let bg_r = 43.0f32 - 9.0f32 * vf
+            let bg_g = 46.0f32 - 10.0f32 * vf
+            let bg_b = 53.0f32 - 11.0f32 * vf
+
+            for tx in 0i32..tile {
+                let sx0 = ((tx * vr) / tile)
+                let sx1 = if sx0 + 1i32 < vr { sx0 + 1i32 } else { sx0 }
+                // 2x2 box supersample for clean antialiased edges & crisp detail
+                let s_idx: [u64; 4] = [
+                    (sy0 * vr + sx0).to_u64(),
+                    (sy0 * vr + sx1).to_u64(),
+                    (sy1 * vr + sx0).to_u64(),
+                    (sy1 * vr + sx1).to_u64(),
+                ]
+                let fg_cnt: f32 = 0.0f32
+                let acc_r: f32 = 0.0f32
+                let acc_g: f32 = 0.0f32
+                let acc_b: f32 = 0.0f32
+                for k in 0u64..4u64 {
+                    let p = s_idx[k]
+                    if msk[p] > 128u8 {
+                        let ar = alb[p * 3u64 + 0u64].to_f32()
+                        let ag = alb[p * 3u64 + 1u64].to_f32()
+                        let ab = alb[p * 3u64 + 2u64].to_f32()
+                        // Skip exterior white/black VAE halo pixels at the 1-px silhouette border
+                        let is_white_halo = ar > 242.0f32 && ag > 242.0f32 && ab > 242.0f32
+                        let is_black_halo = ar < 10.0f32 && ag < 10.0f32 && ab < 10.0f32
+                        if !is_white_halo && !is_black_halo {
+                            let nx = nrm[p * 3u64 + 0u64].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+                            let ny = nrm[p * 3u64 + 1u64].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+                            let nz = nrm[p * 3u64 + 2u64].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+                            let ndl = std.f32.clamp(nx * lx + ny * ly + nz * lz, -1.0f32, 1.0f32)
+                            // Soft-wrap studio shading (0.80..1.04) preserves vibrant anime/PBR albedo with clean 3D form!
+                            let shade = 0.80f32 + 0.24f32 * (0.5f32 + 0.5f32 * ndl)
+                            acc_r += ar * shade
+                            acc_g += ag * shade
+                            acc_b += ab * shade
+                            fg_cnt += 1.0f32
+                        }
+                    }
+                }
+                let cov = fg_cnt * 0.25f32
+                let fr = if fg_cnt > 0.0f32 { acc_r / fg_cnt } else { bg_r }
+                let fg = if fg_cnt > 0.0f32 { acc_g / fg_cnt } else { bg_g }
+                let fb = if fg_cnt > 0.0f32 { acc_b / fg_cnt } else { bg_b }
+                let rr = std.f32.clamp(fr * cov + bg_r * (1.0f32 - cov), 0.0f32, 255.0f32).to_u8()
+                let rg = std.f32.clamp(fg * cov + bg_g * (1.0f32 - cov), 0.0f32, 255.0f32).to_u8()
+                let rb = std.f32.clamp(fb * cov + bg_b * (1.0f32 - cov), 0.0f32, 255.0f32).to_u8()
+                let dst = ((oy + ty) * out_w + (ox + tx)).to_u64() * 3u64
+                img[dst + 0u64] = rr
+                img[dst + 1u64] = rg
+                img[dst + 2u64] = rb
+            }
+        }
+    }
+    let png = encode_rgb_png_bytes(img.view_of(), out_w, out_h)?
+    try { std.sys.Fs.write(out_path, png)? } catch { std.sys.IoError { .. } => fail .Io("failed writing studio preview png: ${out_path}") }
+}
+
 priv fn ut_le_f32(b: [u8], byte_off: u64) -> f32 {
     let u = b[byte_off].to_u32()
         | (b[byte_off + 1u64].to_u32() << 8u32)
@@ -1146,7 +1264,7 @@ pub fn run_ultratex_4k_pbr(
     let bake_4k_ms = ut_now_ms() - t_bk0
 
     // ========================================================================
-    // PHASE 6: Pure-Blood Binary glTF 2.0 (.glb) Writer!
+    // PHASE 6: Pure-Blood Binary glTF 2.0 (.glb) Writer + Auto 4-Angle Studio Preview PNG!
     // ========================================================================
     let t_g0 = ut_now_ms()
     if !cfg.debug_dir.is_empty() {
@@ -1154,6 +1272,14 @@ pub fn run_ultratex_4k_pbr(
         save_debug_png("${cfg.debug_dir}/ut_mr_4k.png", mr_4k_u8.view_of(), tr, tr)?
     }
     write_pbr_glb(cfg.out_glb_path, mesh, albedo_4k_u8.view_of(), mr_4k_u8.view_of(), tr)?
+    let preview_png_path = derive_preview_png_path(cfg.out_glb_path)
+    save_studio_preview_sheet_4view(
+        preview_png_path,
+        alb_views_rgb.view_of(),
+        norm_views_rgb.view_of(),
+        mask_views_u8.view_of(),
+        vr,
+    )?
     let glb_write_ms = ut_now_ms() - t_g0
     let total_ms = ut_now_ms() - t_all0
 
@@ -1171,5 +1297,6 @@ pub fn run_ultratex_4k_pbr(
         peak_vram_mb: peak_vram,
         out_tris: mesh.faces.len() / 3u64,
         out_verts: mesh.verts.len() / 3u64,
+        preview_png_path,
     }
 }

@@ -11,9 +11,10 @@ Copy and paste this prompt into your AI coding assistant (Claude Code, Antigravi
 ```text
 Set up Blood3D from https://github.com/UwUCammie/blood3d on my computer.
 1. Clone https://github.com/UwUCammie/blood3d and check if the Blood compiler (`blood`) and ROCm (`hipcc`) are installed (install or report anything missing).
-2. Detect my GPU architecture (e.g. `rocminfo` / `lspci`) and build `libblood_rocm_infer.so`, `libblood_hip_kernels.so`, and the Pure-Blood `blood3d` release binary (`blood build --release -o build/blood3d blood3d_cli`) installed into `~/.local/bin/blood3d` and `~/.local/lib/`.
+2. Detect my GPU architecture (e.g. `rocminfo` / `lspci`) and build `libblood_rocm_infer.so`, `libblood_hip_kernels.so`, and the Pure-Blood `blood3d` release binary (`blood build --release -o build/blood3d blood3d_cli`) installed into `~/.local/bin/blood3d` (and symlink/copy as `~/.local/bin/gen3d`) and `~/.local/lib/`.
 3. Run `blood3d status` and `blood3d profiles` to confirm my GPU and auto-selected hardware optimization profile (and verify VRAM headroom). If my GPU doesn't have a dedicated profile in `crates/pf_cuda/profiles.blood` yet, let me know so we can add one!
-4. Configure `BLOOD3D_MODELS_DIR` to point to my model checkpoints directory (or tell me which `.safetensors` checkpoints I need to download) and run `blood test blood3d_rig` to verify everything works.
+4. Install the bundled AI skill from `skills/comfy3d/SKILL.md` into my AI assistant's skills directory (e.g. `~/.gemini/config/skills/comfy3d/SKILL.md` and/or `~/.claude/skills/comfy3d/SKILL.md`), replacing `$BLOOD3D_DIR` with the cloned repo path so that whenever I type `blood3d` or `comfy3d` with an image, you automatically generate the 4K PBR `.glb`, render the finished textured model on a dark-grey studio backdrop (via Baku `ba` if installed, or `blood3d`'s built-in `preview_png`), and embed the rendered preview directly in chat without asking — never showing raw purple normal maps.
+5. Configure `BLOOD3D_MODELS_DIR` to point to my model checkpoints directory (or tell me which `.safetensors` checkpoints I need to download) and run `blood test blood3d_rig` to verify everything works.
 ```
 
 ---
@@ -24,9 +25,10 @@ Set up Blood3D from https://github.com/UwUCammie/blood3d on my computer.
 
 ### Pipeline Highlights
 - **BiRefNet Foreground Matting (Pure Blood + Wave32 HIP):** Full Swin-Large 12×12 + ASPP Deformable Conv2d matting with fused BatchNorm folding (`~120 ms` @ `1024×1024`).
-- **Pixal3D Multi-View 1024³ Geometry (Pure Blood + Wave32 HIP):** DINOv3-L/16 NAF + 3-stage sparse 3D flow-matching (`32³ → 64³ → 1024³`) + Shape VAE + `448³` crisp watertight solid remeshing + `180K`-triangle strict QEM decimation + 14-axis PCA UV unwrapping & bitmask atlas packing (`0` boundary edges, `0` non-manifold edges).
-- **UltraTex 4K PBR Painter (Pure Blood + Wave32 INT8 WMMA):** FLUX.2-Klein 9B INT8 ConvRot-256 + instant BF16 LoRA bypass swap (Albedo + Metallic/Roughness), XOR-swizzled **Wave32 FULL-INT8 WMMA SageAttention**, **Pure-Blood FBCache**, **Dual-Resolution PBR (`1024px` Albedo / `640px` MR)**, zero-copy `mmap` pinned async DMA streaming, and 4K GPU UV rasterization + 6-view projection + 3D surface color diffusion + JFA fill (`< 150 ms`).
-- **Pure-Blood Anatomical Auto-Rigging (`blood3d rig-plan`):** 25-bone A-pose / T-pose rig planner with Z-sliced arm tracking, touching-thigh crotch isolation, tail/wing centering, and zero cuff leaks.
+- **Pixal3D Multi-View 1024³ Geometry (Pure Blood + Wave32 HIP):** DINOv3-L/16 NAF + 3-stage exact-BF16 sparse 3D flow-matching (`32³ → 64³ → 1024³`) + Shape VAE + `512³` tight-seal watertight solid remeshing + `180K`-triangle strict QEM decimation + 2-pass Taubin polish + cohesive 14-axis PCA UV unwrapping & bitmask atlas packing (`0` boundary edges, `0` non-manifold edges).
+- **UltraTex 4K PBR Painter (Pure Blood + Wave32 INT8 WMMA):** FLUX.2-Klein 9B INT8 ConvRot-256 + instant BF16 LoRA bypass swap (Albedo + cleaned dielectric Metallic/Roughness), XOR-swizzled **Wave32 FULL-INT8 WMMA SageAttention**, **Pure-Blood FBCache**, **Dual-Resolution PBR (`1024px` Albedo / `640px` MR)**, zero-copy `mmap` pinned async DMA streaming, 6-px depth-aware macro-occlusion bleed guard + white/black halo rejection, 4K GPU UV rasterization + 6-view projection + 3D surface color diffusion + JFA fill (`< 170 ms`), and **automatic 2×2 dark-grey studio 4-angle shaded preview PNG (`<out_stem>_preview.png`)** returned in stdout JSON!
+- **Pure-Blood Anatomical Auto-Rigging (`blood3d rig-plan`) + Self-Contained Baku Studio Stage (`scripts/apply_blood_rig.js`):** 25-bone A-pose / T-pose rig planner with Z-sliced arm tracking, touching-thigh crotch isolation, tail/wing centering, zero cuff leaks, and `styleMode: 'anime' | 'pbr'` dark-grey studio Cycles presentation.
+- **Bundled AI Skill (`skills/comfy3d/SKILL.md`):** Drop-in skill for Claude Code / Antigravity / T3 Code / Codex that automatically runs `blood3d`, renders the finished textured `.glb` (via Baku or built-in `preview_png`), and embeds the final 4-angle showcase directly in chat.
 - **Multi-View Turnaround Sheet Auto-Splitter (`--sheet`):** Automatically foreground-segments, splits, and foot-baseline-aligns 2/3/4-panel character sheets in Pure Blood.
 
 ---

@@ -9,7 +9,26 @@
 
 import bpy from 'bpy';
 import { Vector, Matrix } from 'mathutils';
-import { findTargetMesh } from 'baku_autorig.js';
+
+export function findTargetMesh(meshName = null) {
+  if (meshName) {
+    const candidate = D.objects.get(meshName);
+    if (candidate && candidate.type === 'MESH') return candidate;
+  }
+  const meshes = Array.from(C.scene.objects).filter(
+    (o) =>
+      o.type === 'MESH' &&
+      !o.name.startsWith('Stage_') &&
+      !o.name.startsWith('_BakuStudio_') &&
+      !o.name.startsWith('_BloodStudio_') &&
+      o.name !== 'Cube'
+  );
+  if (meshes.length === 0) {
+    throw new Error('No target mesh found in scene.');
+  }
+  meshes.sort((a, b) => b.data.polygons.length - a.data.polygons.length);
+  return meshes[0];
+}
 
 function getWorldBounds(obj) {
   const mw = Matrix(obj.matrix_world);
