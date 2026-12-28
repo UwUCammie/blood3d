@@ -1090,12 +1090,16 @@ pub fn run_ultratex_4k_pbr(
             let blend_e = 8.0f32
             for vi in 0u64..6u64 {
                 let c = cams[vi]
+                // Reference-grounded equatorial views (0..3) carry full 1.0 weight;
+                // unreferenced pole views (top=4, bottom=5) carry 0.25 weight so they fill
+                // pure crown/sole surfaces seamlessly without smudging antlers/shoulders/face!
+                let view_w = if vi >= 4u64 { 0.25f32 } else { 1.0f32 }
                 let cam16: [f32; 16] = [
                     c.eye_x, c.eye_y, c.eye_z,
                     c.rx, c.ry, c.rz,
                     c.ux, c.uy, c.uz,
                     c.fx, c.fy, c.fz,
-                    0.0f32, c.tan_half_fov, 1.0f32, 0.0f32,
+                    0.0f32, c.tan_half_fov, view_w, 0.0f32,
                 ]
                 ut_upload_f32(d_cam, cam16)?
                 if pass == 0i32 {

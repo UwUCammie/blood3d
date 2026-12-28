@@ -144,8 +144,8 @@ pub fn prepare_textured_mesh(
     let work_v: Vec<f32> = dec_v.items.slice(0u64, nv * 3u64).to_vec()
     let work_f: Vec<i32> = dec_f.items.slice(0u64, nf * 3u64).to_vec()
 
-    // 4. Crisp 1-pass volume-preserving Taubin polish (smooths triangulation micro-facets while keeping sharp hair & cloth creases!)
-    let _rt = blood3d_rocm.mesh_taubin_smooth(mut work_v.items.slice_mut(0u64, nv * 3u64), work_f.view_of(), nv, nf, 1u64, 0.22f32, -0.23f32)
+    // 4. Crisp 2-pass volume-preserving Taubin polish (smooths marching-tetrahedra micro-facets while keeping sharp hair & cloth creases!)
+    let _rt = blood3d_rocm.mesh_taubin_smooth(mut work_v.items.slice_mut(0u64, nv * 3u64), work_f.view_of(), nv, nf, 2u64, 0.25f32, -0.26f32)
 
     // 5. Smooth outward area-weighted vertex normals
     let vnorms: Vec<f32> = Vec.with_capacity(nv * 3u64)
@@ -208,10 +208,10 @@ pub fn prepare_textured_mesh(
         }
     }
 
-    // 8. 20 passes of majority label smoothing + 5 passes of small-chart absorption -> ~60-160 HUGE clean charts!
+    // 8. 28 passes of majority label smoothing + 8 passes of small-chart absorption -> fewer, larger cohesive UV charts with minimal seam bleed!
     let next_lbl: Vec<u8> = Vec.with_capacity(nf)
     for fi in 0u64..nf { next_lbl.push(f_lbl[fi]) }
-    for _pass in 0i32..20i32 {
+    for _pass in 0i32..28i32 {
         for fi in 0u64..nf {
             let cur = f_lbl[fi]
             let nb0 = f_nb[fi * 3u64 + 0u64]
@@ -221,7 +221,7 @@ pub fn prepare_textured_mesh(
             let l1 = if nb1 >= 0i32 { f_lbl[nb1.to_u64()] } else { cur }
             let l2 = if nb2 >= 0i32 { f_lbl[nb2.to_u64()] } else { cur }
             let cand = if l0 == l1 { l0 } else if l1 == l2 { l1 } else if l0 == l2 { l0 } else { cur }
-            if cand != cur && axis14_dot(cand, f_nx[fi], f_ny[fi], f_nz[fi]) > 0.34f32 {
+            if cand != cur && axis14_dot(cand, f_nx[fi], f_ny[fi], f_nz[fi]) > 0.28f32 {
                 next_lbl[fi] = cand
             } else {
                 next_lbl[fi] = cur
@@ -234,7 +234,7 @@ pub fn prepare_textured_mesh(
     for _ in 0u64..nf { comp_vis.push(0u8) }
     let cq: Vec<u64> = []
     let ctris: Vec<u64> = []
-    for _absorb in 0i32..5i32 {
+    for _absorb in 0i32..8i32 {
         for fi in 0u64..nf { comp_vis[fi] = 0u8 }
         for seed in 0u64..nf {
             if comp_vis[seed] != 0u8 { continue }
@@ -259,7 +259,7 @@ pub fn prepare_textured_mesh(
                     }
                 }
             }
-            if ctris.len() < 48u64 {
+            if ctris.len() < 220u64 {
                 let best_l = lbl
                 let best_c = 0u32
                 for la in 0u64..14u64 {
@@ -269,7 +269,7 @@ pub fn prepare_textured_mesh(
                     let ok = true
                     for ti in 0u64..ctris.len() {
                         let t = ctris[ti]
-                        if axis14_dot(best_l, f_nx[t], f_ny[t], f_nz[t]) <= 0.22f32 { ok = false; break }
+                        if axis14_dot(best_l, f_nx[t], f_ny[t], f_nz[t]) <= 0.20f32 { ok = false; break }
                     }
                     if ok {
                         for ti in 0u64..ctris.len() { f_lbl[ctris[ti]] = best_l }

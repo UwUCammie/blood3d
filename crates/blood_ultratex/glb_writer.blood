@@ -48,13 +48,20 @@ pub fn write_pbr_glb(
 
     // Encode both 4K PBR textures as lossless PNGs
     let alb_png = encode_rgb_png_bytes(albedo_rgb_u8, tex_res, tex_res)?
-    // Ensure glTF MR PNG has R=255 (unused/AO=1), G=roughness, B=metallic!
+    // Clean glTF MR PNG: R=255 (AO=1), G=roughness, B=metallic.
+    // Suppress spurious low-metallic diffusion blotches on skin/hair/cloth (B < 150 -> 0)
+    // and enforce clean matte-velvet floor roughness (G >= 175 -> ~0.686) on non-metals
+    // so stylized/organic characters never get patchy plastic/metallic glare!
     let n_px = tex_res.to_u64() * tex_res.to_u64()
     let mr_fixed: Vec<u8> = Vec.with_capacity(n_px * 3u64)
     for i in 0u64..n_px {
+        let raw_g = mr_rgb_u8[i * 3u64 + 1u64]
+        let raw_b = mr_rgb_u8[i * 3u64 + 2u64]
+        let met = if raw_b < 150u8 { 0u8 } else { raw_b }
+        let rough = if met == 0u8 && raw_g < 175u8 { 175u8 } else { raw_g }
         mr_fixed.push(255u8)
-        mr_fixed.push(mr_rgb_u8[i * 3u64 + 1u64])
-        mr_fixed.push(mr_rgb_u8[i * 3u64 + 2u64])
+        mr_fixed.push(rough)
+        mr_fixed.push(met)
     }
     let mr_png = encode_rgb_png_bytes(mr_fixed.view_of(), tex_res, tex_res)?
 

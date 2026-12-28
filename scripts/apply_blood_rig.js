@@ -33,9 +33,11 @@ function getWorldBounds(obj) {
 }
 
 /**
- * Refined ArtStation-grade Cycles studio showcase stage:
- * Clean bright-neutral seamless studio world, shadow-catcher ground (zero ugly hard horizon),
- * balanced warm-key / cool-fill / crisp-rim softbox 3-point lighting, AgX Medium-High Contrast!
+ * Refined ArtStation / Anime-Figure Cycles studio showcase stage:
+ * - styleMode: 'anime' (crisp vibrant colors, zero double-shadow mud, matte-velvet low-specular,
+ *   soft wrap lighting + subtle emission lift matching Genshin/VRChat/anime figure presentation)
+ *   or 'pbr' (classic realistic 3-point softbox lighting with AgX Medium-High Contrast).
+ * Always uses sleek dark-grey seamless studio gallery backdrop + shadow-catcher ground.
  */
 async function renderArtStationStudio({
   obj,
@@ -44,6 +46,7 @@ async function renderArtStationStudio({
   resolution = [1024, 1024],
   samples = 48,
   device = 'GPU',
+  styleMode = 'anime',
 }) {
   const b = getWorldBounds(obj);
   const maxDim = Math.max(b.size[0], b.size[1], b.size[2], 0.2);
@@ -52,6 +55,7 @@ async function renderArtStationStudio({
   const minZ = b.min[2];
   const scene = C.scene;
   const tempObjs = [];
+  const isAnime = styleMode === 'anime';
 
   const prev = {
     engine: scene.render.engine,
@@ -63,9 +67,16 @@ async function renderArtStationStudio({
   };
 
   scene.render.engine = 'CYCLES';
-  scene.view_settings.view_transform = 'AgX';
-  scene.view_settings.look = 'AgX - Medium High Contrast';
-  scene.view_settings.exposure = 0.05;
+  if (isAnime) {
+    // Preserve exact vibrant anime palette without muddy AgX desaturation or dark bang shadow crush
+    scene.view_settings.view_transform = 'Standard';
+    scene.view_settings.look = 'None';
+    scene.view_settings.exposure = -0.22;
+  } else {
+    scene.view_settings.view_transform = 'AgX';
+    scene.view_settings.look = 'AgX - Medium High Contrast';
+    scene.view_settings.exposure = 0.05;
+  }
 
   if (!scene.world) scene.world = D.worlds.new('_BloodStudioWorld');
   scene.world.use_nodes = true;
@@ -75,15 +86,46 @@ async function renderArtStationStudio({
     prev.worldStr = bg.inputs[1].default_value;
     // Sleek dark-grey studio gallery backdrop (keeps light/bright characters & white fur crisp!)
     bg.inputs[0].default_value = [0.09, 0.095, 0.11, 1.0];
-    bg.inputs[1].default_value = 0.72;
+    bg.inputs[1].default_value = isAnime ? 0.55 : 0.72;
   }
 
-  // Balanced 3-point softbox lighting: warm key + soft sky fill + clean top-back rim
-  const lights = [
-    ['_BloodStudio_Key', [2.1, -2.8, 2.1], 245 * radius * radius, 2.4 * radius, [1.0, 0.96, 0.92]],
-    ['_BloodStudio_Fill', [-2.5, -2.0, 1.3], 150 * radius * radius, 3.0 * radius, [0.91, 0.95, 1.0]],
-    ['_BloodStudio_Rim', [-0.6, 2.7, 2.3], 210 * radius * radius, 2.0 * radius, [1.0, 0.98, 0.95]],
-  ];
+  // Stylized Anime material polish (matte-velvet Specular IOR Level=0.08 + clean Albedo Emission lift=0.36
+  // to eliminate plastic glare and muddy realistic double-shadows on cel-shaded textures!)
+  const matBackup = [];
+  if (isAnime) {
+    for (const mat of Array.from(obj.data.materials)) {
+      if (!mat || !mat.use_nodes || !mat.node_tree) continue;
+      const nt = mat.node_tree;
+      const bsdf = nt.nodes.get('Principled BSDF');
+      if (!bsdf) continue;
+      const specIn = bsdf.inputs.get('Specular IOR Level');
+      const emColIn = bsdf.inputs.get('Emission Color');
+      const emStrIn = bsdf.inputs.get('Emission Strength');
+      const baseIn = bsdf.inputs.get('Base Color');
+      const prevSpec = specIn ? specIn.default_value : null;
+      const prevEmStr = emStrIn ? emStrIn.default_value : null;
+      let addedLink = null;
+      if (specIn) specIn.default_value = 0.08;
+      if (baseIn && emColIn && emStrIn && baseIn.links && baseIn.links.length > 0 && emColIn.links.length === 0) {
+        addedLink = nt.links.new(baseIn.links[0].from_socket, emColIn);
+        emStrIn.default_value = 0.30;
+      }
+      matBackup.push({ nt, specIn, prevSpec, emStrIn, prevEmStr, addedLink });
+    }
+  }
+
+  // Balanced 3-point softbox lighting: anime uses softer broad wrap key/fill + crisp rim; PBR uses classic directional key
+  const lights = isAnime
+    ? [
+        ['_BloodStudio_Key', [1.4, -3.0, 1.6], 115 * radius * radius, 3.6 * radius, [1.0, 0.99, 0.98]],
+        ['_BloodStudio_Fill', [-2.2, -2.5, 1.1], 95 * radius * radius, 4.0 * radius, [0.96, 0.98, 1.0]],
+        ['_BloodStudio_Rim', [-0.4, 2.8, 2.0], 140 * radius * radius, 2.2 * radius, [1.0, 0.99, 0.97]],
+      ]
+    : [
+        ['_BloodStudio_Key', [2.1, -2.8, 2.1], 245 * radius * radius, 2.4 * radius, [1.0, 0.96, 0.92]],
+        ['_BloodStudio_Fill', [-2.5, -2.0, 1.3], 150 * radius * radius, 3.0 * radius, [0.91, 0.95, 1.0]],
+        ['_BloodStudio_Rim', [-0.6, 2.7, 2.3], 210 * radius * radius, 2.0 * radius, [1.0, 0.98, 0.95]],
+      ];
   const cVec = Vector(center);
   for (const [lname, off, energy, size, col] of lights) {
     const ld = D.lights.new(lname, { type: 'AREA' });
@@ -165,6 +207,13 @@ async function renderArtStationStudio({
         }
       }
     }
+    for (const mb of matBackup) {
+      if (mb.addedLink) {
+        try { mb.nt.links.remove(mb.addedLink); } catch (_) {}
+      }
+      if (mb.specIn && mb.prevSpec !== null) mb.specIn.default_value = mb.prevSpec;
+      if (mb.emStrIn && mb.prevEmStr !== null) mb.emStrIn.default_value = mb.prevEmStr;
+    }
     scene.render.engine = prev.engine;
     scene.view_settings.view_transform = prev.viewTransform;
     scene.view_settings.look = prev.look;
@@ -211,6 +260,7 @@ export async function applyBloodRig({
   outBlend,
   samples = 32,
   device = 'GPU',
+  styleMode = 'anime',
 }) {
   await ba.asset.import({ path: inGlb, import_pack_images: true });
   const obj = findTargetMesh('Mesh_0');
@@ -357,7 +407,7 @@ export async function applyBloodRig({
     await ba.mesh.bmesh_ops({ object: obj.name, ops: [{ op: 'set_smooth_shading', smooth: true }] });
   }
 
-  // 5. Render pre-rig 4-angle ArtStation studio preview + 3/4 ISO render (Cycles HIP GPU!)
+  // 5. Render pre-rig 4-angle ArtStation / Anime studio preview + 3/4 ISO render (Cycles HIP GPU!)
   const preview = await renderArtStationStudio({
     obj,
     outPng: previewIsoPng,
@@ -365,6 +415,7 @@ export async function applyBloodRig({
     resolution: [1024, 1024],
     samples,
     device,
+    styleMode,
   });
 
   // 6. Build exact Blood-planned armature (22 humanoid bones + auto Tail & Wings!)
@@ -643,6 +694,7 @@ export async function applyBloodRig({
       resolution: [1024, 1024],
       samples,
       device,
+      styleMode,
     });
 
     // Reset cleanly to rest pose before saving/exporting!

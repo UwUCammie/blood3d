@@ -2206,11 +2206,11 @@ __global__ void k_project_view_uv_cam16(
         px_p = 2.0f * ortho_half / (float)H;
     }
 
-    if (fabsf(gx) >= 1.0f || fabsf(gy) >= 1.0f || cs <= 0.0f) return;
+    if (fabsf(gx) >= 1.0f || fabsf(gy) >= 1.0f || cs <= 0.18f) return;
 
-    float cs_c = cs > 0.05f ? cs : 0.05f;
-    float tan_v = sqrtf(fmaxf(0.0f, 1.0f - cs * cs)) / cs_c;
-    float tol = 2.5f * px_p * (1.0f + tan_v) + 1e-4f * dist;
+    float cs_c = cs > 0.35f ? cs : 0.35f;
+    float tan_v = fminf(sqrtf(fmaxf(0.0f, 1.0f - cs * cs)) / cs_c, 2.2f);
+    float tol = 1.6f * px_p * (1.0f + tan_v) + 1e-4f * dist;
 
     float sfx = (gx + 1.0f) * (0.5f * (float)W) - 0.5f;
     float sfy = (1.0f - gy) * (0.5f * (float)H) - 0.5f;
@@ -2267,7 +2267,8 @@ __global__ void k_project_view_uv_cam16(
     float val2 = clean ? bic2 : (lin2 * inv_cov);
 
     float fade = ut_sample_fade_bilinear(fades, H, W, gx, -gy);
-    float w = cov * fade * powf(cs, blend_exp);
+    float view_w = (cam[14] > 0.0f) ? cam[14] : 1.0f;
+    float w = view_w * cov * fade * powf(cs, blend_exp);
     num[idx * 3u + 0u] += w * val0;
     num[idx * 3u + 1u] += w * val1;
     num[idx * 3u + 2u] += w * val2;
@@ -2292,12 +2293,15 @@ int32_t rocmk_project_view_uv_cam16(
 }
 
 // ============================================================================
-// High-Quality Smooth 12-px Silhouette Edge Fade + Background Rim Halo Rejection
-// Matches ComfyUI BakeTextureFromViews (_depth_edges + _edge_fade(12) + _background_rim_keep)
+// High-Quality Smooth 12-px Silhouette Edge Fade + Background-Side Occlusion
+// Guard + White/Black Silhouette Halo Rejection
+// Eliminates foreground-over-background projection bleed (e.g. A-pose hands
+// over hips, bangs over face/eyelids, antlers/collar over hair) and VAE halo!
 // ============================================================================
 __global__ void k_depth_edges_mark(
     const float* __restrict__ depth, int32_t H, int32_t W, float ortho_half, float tan_half_fov,
-    uint8_t* __restrict__ edge_u8, uint8_t* __restrict__ out_u8
+    uint8_t* __restrict__ edge_u8, uint8_t* __restrict__ out_u8,
+    uint8_t* __restrict__ occ_bg_u8, float* __restrict__ occ_d_f32
 ) {
     int32_t pix = (int32_t)(blockIdx.x * blockDim.x + threadIdx.x);
     if (pix >= H * W) return;
@@ -2306,22 +2310,83 @@ __global__ void k_depth_edges_mark(
     if (d <= 0.0f || !isfinite(d)) {
         edge_u8[pix] = 1u;
         out_u8[pix] = 1u;
+        occ_bg_u8[pix] = 0u;
+        occ_d_f32[pix] = 0.0f;
         return;
     }
     out_u8[pix] = 0u;
     float px_p = (ortho_half > 0.0f) ? (2.0f * ortho_half / (float)H) : (d * 2.0f * tan_half_fov / (float)H);
     bool e = false;
+    bool is_occ_bg = false;
     const int dx4[4] = {-1, 1, 0, 0};
     const int dy4[4] = {0, 0, -1, 1};
     for (int k = 0; k < 4; ++k) {
         int nx = x + dx4[k], ny = y + dy4[k];
-        if (nx < 0 || nx >= W || ny < 0 || ny >= H) { e = true; break; }
+        if (nx < 0 || nx >= W || ny < 0 || ny >= H) { e = true; continue; }
         float dn = depth[ny * W + nx];
-        if (dn <= 0.0f || !isfinite(dn)) { e = true; break; }
+        if (dn <= 0.0f || !isfinite(dn)) { e = true; continue; }
         float px_n = (ortho_half > 0.0f) ? (2.0f * ortho_half / (float)H) : (dn * 2.0f * tan_half_fov / (float)H);
-        if (fabsf(dn - d) > 8.0f * fmaxf(px_p, px_n)) { e = true; break; }
+        float px_max = fmaxf(px_p, px_n);
+        if (fabsf(dn - d) > 6.0f * px_max) {
+            e = true;
+            // Mark ONLY the farther (occluded/background) side of a macro depth jump (> ~2.8 cm)
+            // (e.g., outer hip behind A-pose hand, hair behind antlers, jacket behind arm)
+            // while preserving delicate facial relief (nose/cheek/eyelid/bangs) in front view!
+            if ((d - dn) > 16.0f * px_max) {
+                is_occ_bg = true;
+            }
+        }
     }
     edge_u8[pix] = e ? 1u : 0u;
+    occ_bg_u8[pix] = is_occ_bg ? 1u : 0u;
+    occ_d_f32[pix] = is_occ_bg ? d : 0.0f;
+}
+
+// Depth-aware background-side occlusion dilation: expands the reject guard across the
+// occluded background surface (hip/cheek/jacket) without ever eroding the foreground
+// hand, hair strand, or antler sitting in front of it!
+__global__ void k_occ_bg_dilate1(
+    const float* __restrict__ depth,
+    const uint8_t* __restrict__ src_u8,
+    const float* __restrict__ src_d,
+    uint8_t* __restrict__ dst_u8,
+    float* __restrict__ dst_d,
+    int32_t H, int32_t W, float ortho_half, float tan_half_fov
+) {
+    int32_t pix = (int32_t)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (pix >= H * W) return;
+    if (src_u8[pix]) {
+        dst_u8[pix] = 1u;
+        dst_d[pix] = src_d[pix];
+        return;
+    }
+    float d = depth[pix];
+    if (d <= 0.0f || !isfinite(d)) {
+        dst_u8[pix] = 0u;
+        dst_d[pix] = 0.0f;
+        return;
+    }
+    float px_p = (ortho_half > 0.0f) ? (2.0f * ortho_half / (float)H) : (d * 2.0f * tan_half_fov / (float)H);
+    int32_t y = pix / W, x = pix % W;
+    uint8_t hit = 0u;
+    float best_d = d;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = min(H - 1, max(0, y + dy));
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = min(W - 1, max(0, x + dx));
+            int32_t npix = ny * W + nx;
+            if (src_u8[npix]) {
+                float sd = src_d[npix];
+                // Only propagate onto pixels at similar or deeper depth (same background surface!)
+                if (d >= sd - 4.0f * px_p) {
+                    hit = 1u;
+                    if (sd < best_d) best_d = sd;
+                }
+            }
+        }
+    }
+    dst_u8[pix] = hit;
+    dst_d[pix] = hit ? best_d : 0.0f;
 }
 
 __global__ void k_edge_dilate_accum(
@@ -2346,6 +2411,7 @@ __global__ void k_edge_fade_finalize_and_rim_keep(
     const float* __restrict__ view_f32,
     const uint8_t* __restrict__ out_u8,
     const uint8_t* __restrict__ sil_rim_u8,
+    const uint8_t* __restrict__ occ_bg_u8,
     float* __restrict__ fades_f32,
     uint8_t* __restrict__ keep_u8,
     int32_t H, int32_t W, float inv_width,
@@ -2358,18 +2424,32 @@ __global__ void k_edge_fade_finalize_and_rim_keep(
     float s = w * w * (3.0f - 2.0f * w);
     fades_f32[pix] = fmaxf(1e-3f, s);
 
-    if (out_u8[pix]) {
+    // Reject exterior background AND the 6-px occluded background boundary around internal depth jumps!
+    if (out_u8[pix] || occ_bg_u8[pix]) {
         keep_u8[pix] = 0u;
         return;
     }
-    if (has_bg && sil_rim_u8[pix]) {
+    if (sil_rim_u8[pix]) {
         float vr = view_f32[pix * 3 + 0];
         float vg = view_f32[pix * 3 + 1];
         float vb = view_f32[pix * 3 + 2];
-        float mdiff = fmaxf(fabsf(vr - bg_r), fmaxf(fabsf(vg - bg_g), fabsf(vb - bg_b)));
-        // Reject ONLY 2-px exterior silhouette halo bleed matching the pure black VAE background
-        // (preserves dark charcoal bodysuit/vest/shorts >= 0.08!)
-        if (mdiff < 0.065f) {
+        // Reject BOTH pure-black VAE background bleed AND clipped pure-white UltraTex silhouette halo bleed!
+        if (has_bg) {
+            float mdiff = fmaxf(fabsf(vr - bg_r), fmaxf(fabsf(vg - bg_g), fabsf(vb - bg_b)));
+            if (mdiff < 0.075f) {
+                keep_u8[pix] = 0u;
+                return;
+            }
+        }
+        if (vr > 0.93f && vg > 0.93f && vb > 0.93f) {
+            keep_u8[pix] = 0u;
+            return;
+        }
+        // Reject antialiased neutral-white/light-grey VAE halo fringe on the exterior silhouette
+        // (antler tips, hair tips, ears) without touching warm saturated fur/skin!
+        float min_c = fminf(vr, fminf(vg, vb));
+        float max_c = fmaxf(vr, fmaxf(vg, vb));
+        if (min_c > 0.76f && (max_c - min_c) < 0.075f) {
             keep_u8[pix] = 0u;
             return;
         }
@@ -2405,16 +2485,28 @@ int32_t rocmk_depth_edges_fade_v2(
     uint8_t* buf_a = nullptr;
     uint8_t* buf_b = nullptr;
     uint8_t* out_u8 = nullptr;
+    uint8_t* occ_a = nullptr;
+    uint8_t* occ_b = nullptr;
+    float* occ_da = nullptr;
+    float* occ_db = nullptr;
     hipError_t err = hipMalloc(&buf_a, (size_t)n);
     if (err != hipSuccess) return (int32_t)err;
     err = hipMalloc(&buf_b, (size_t)n);
     if (err != hipSuccess) { (void)hipFree(buf_a); return (int32_t)err; }
     err = hipMalloc(&out_u8, (size_t)n);
     if (err != hipSuccess) { (void)hipFree(buf_a); (void)hipFree(buf_b); return (int32_t)err; }
+    err = hipMalloc(&occ_a, (size_t)n);
+    if (err != hipSuccess) { (void)hipFree(buf_a); (void)hipFree(buf_b); (void)hipFree(out_u8); return (int32_t)err; }
+    err = hipMalloc(&occ_b, (size_t)n);
+    if (err != hipSuccess) { (void)hipFree(buf_a); (void)hipFree(buf_b); (void)hipFree(out_u8); (void)hipFree(occ_a); return (int32_t)err; }
+    err = hipMalloc(&occ_da, (size_t)n * sizeof(float));
+    if (err != hipSuccess) { (void)hipFree(buf_a); (void)hipFree(buf_b); (void)hipFree(out_u8); (void)hipFree(occ_a); (void)hipFree(occ_b); return (int32_t)err; }
+    err = hipMalloc(&occ_db, (size_t)n * sizeof(float));
+    if (err != hipSuccess) { (void)hipFree(buf_a); (void)hipFree(buf_b); (void)hipFree(out_u8); (void)hipFree(occ_a); (void)hipFree(occ_b); (void)hipFree(occ_da); return (int32_t)err; }
 
     (void)hipMemsetAsync((void*)(uintptr_t)fades_f32_ptr, 0, (size_t)n * sizeof(float), st);
     hipLaunchKernelGGL(k_depth_edges_mark, dim3(bl), dim3(256), 0, st,
-        (const float*)(uintptr_t)depth_ptr, H, W, ortho_half, tan_half_fov, buf_a, out_u8);
+        (const float*)(uintptr_t)depth_ptr, H, W, ortho_half, tan_half_fov, buf_a, out_u8, occ_a, occ_da);
 
     const int32_t fade_w = 12;
     uint8_t* cur = buf_a;
@@ -2425,9 +2517,25 @@ int32_t rocmk_depth_edges_fade_v2(
         uint8_t* tmp = cur; cur = nxt; nxt = tmp;
     }
 
-    // Exact 2-pixel exterior silhouette rim (matches ComfyUI _background_rim_keep!)
+    // 6-px depth-aware background-side macro-occlusion guard (only triggers on > 16*px_max macro jumps,
+    // killing 100% of hand-on-hip / arm-on-torso halo bleed while keeping front facial/collar edges razor sharp!)
+    uint8_t* oc_cur = occ_a;
+    uint8_t* oc_nxt = occ_b;
+    float* od_cur = occ_da;
+    float* od_nxt = occ_db;
+    const int32_t occ_dil = (H >= 900) ? 6 : 4;
+    for (int32_t step = 0; step < occ_dil; ++step) {
+        hipLaunchKernelGGL(k_occ_bg_dilate1, dim3(bl), dim3(256), 0, st,
+            (const float*)(uintptr_t)depth_ptr, oc_cur, od_cur, oc_nxt, od_nxt,
+            H, W, ortho_half, tan_half_fov);
+        uint8_t* tu = oc_cur; oc_cur = oc_nxt; oc_nxt = tu;
+        float* tf = od_cur; od_cur = od_nxt; od_nxt = tf;
+    }
+
+    // 3-pixel exterior silhouette rim for white/black halo rejection
     hipLaunchKernelGGL(k_mask_dilate1, dim3(bl), dim3(256), 0, st, out_u8, buf_a, H, W);
     hipLaunchKernelGGL(k_mask_dilate1, dim3(bl), dim3(256), 0, st, buf_a, buf_b, H, W);
+    hipLaunchKernelGGL(k_mask_dilate1, dim3(bl), dim3(256), 0, st, buf_b, buf_a, H, W);
 
     // Check corner pixel of view_f32 on host to detect exact pure-black VAE background!
     float corner_rgb[3] = {0.0f, 0.0f, 0.0f};
@@ -2436,7 +2544,7 @@ int32_t rocmk_depth_edges_fade_v2(
     int32_t has_bg = (corner_rgb[0] < 0.08f && corner_rgb[1] < 0.08f && corner_rgb[2] < 0.08f) ? 1 : 0;
 
     hipLaunchKernelGGL(k_edge_fade_finalize_and_rim_keep, dim3(bl), dim3(256), 0, st,
-        (const float*)(uintptr_t)view_f32_ptr, out_u8, buf_b,
+        (const float*)(uintptr_t)view_f32_ptr, out_u8, buf_a, oc_cur,
         (float*)(uintptr_t)fades_f32_ptr, (uint8_t*)(uintptr_t)keep_u8_ptr,
         H, W, 1.0f / (float)fade_w, corner_rgb[0], corner_rgb[1], corner_rgb[2], has_bg);
 
@@ -2444,6 +2552,10 @@ int32_t rocmk_depth_edges_fade_v2(
     (void)hipFree(buf_a);
     (void)hipFree(buf_b);
     (void)hipFree(out_u8);
+    (void)hipFree(occ_a);
+    (void)hipFree(occ_b);
+    (void)hipFree(occ_da);
+    (void)hipFree(occ_db);
     return (int32_t)err;
 }
 
