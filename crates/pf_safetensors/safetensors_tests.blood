@@ -1,0 +1,16 @@
+namespace pf_safetensors
+
+test "parse_header_json parses real safetensors metadata and offsets" {
+    let raw: str = "{\"__metadata__\":{\"format\":\"pt\"},\"model.diffusion_model.input_blocks.0.0.weight\":{\"dtype\":\"F16\",\"shape\":[320,4,3,3],\"data_offsets\":[0,23040]},\"model.diffusion_model.time_embed.0.bias\":{\"dtype\":\"F16\",\"shape\":[1280],\"data_offsets\":[23040,25600]}}"
+    let hdr: SafetensorsHeader = try {
+        parse_header_json(raw, 8u64 + raw.len())?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert hdr.tensors.len() == 2u64
+    let .Some(i0) = hdr.index_by_name.lookup("model.diffusion_model.input_blocks.0.0.weight") else { assert false; return }
+    assert hdr.tensors[i0].dtype == .F16
+    assert hdr.tensors[i0].shape.len() == 4u64
+    assert hdr.tensors[i0].shape[0] == 320u64
+    assert tensor_byte_len(hdr.tensors[i0]) == 23040u64
+}

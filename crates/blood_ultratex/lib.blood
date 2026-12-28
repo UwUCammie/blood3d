@@ -1,0 +1,70 @@
+/// 100% Pure-Blood + AMD RDNA 3 (gfx1100 Wave32 HIP) UltraTex 4K PBR Texturing,
+/// UV Unwrapping, Multi-View GPU Baking & Binary glTF 2.0 (.glb) Export Engine!
+/// ZERO Python, ZERO PyTorch, ZERO xatlas, ZERO trimesh!
+namespace blood_ultratex
+
+@derive(Eq, Show)
+pub enum UltraTexError {
+    Io(str),
+    Image(str),
+    Safetensors(pf_safetensors.SafetensorsError),
+    Cuda(pf_cuda.CudaError),
+    Kernel(pf_kernels.KernelError),
+    Vae(pf_vae_next.VaeNextError),
+    Flux2(pf_flux2.Flux2Error),
+    Vision(blood_vision.VisionError),
+    InvalidConfig(str),
+}
+
+pub struct UltraTexPaths {
+    pub flux2_9b_ckpt: str,
+    pub ultratex_vae_ckpt: str,
+    pub empty_prompt_ckpt: str,
+    pub albedo_lora_ckpt: str,
+    pub mr_lora_ckpt: str,
+}
+
+pub fn default_ultratex_paths() -> UltraTexPaths needs { std.sys.Env } {
+    let md: str = if std.sys.Env.var("BLOOD3D_MODELS_DIR") is .Some(d) {
+        if !d.is_empty() { d } else { "" }
+    } else { "" }
+    let base: str = if !md.is_empty() {
+        md
+    } else if std.sys.Env.var("COMFYUI_DIR") is .Some(c) {
+        if !c.is_empty() { "${c}/models" } else { "./models" }
+    } else {
+        let home = std.sys.Env.var("HOME") ?? "."
+        "${home}/Documents/coding/ComfyUI/models"
+    }
+    UltraTexPaths {
+        flux2_9b_ckpt: "${base}/diffusion_models/flux-2-klein-base-9b_int8_convrot.safetensors",
+        ultratex_vae_ckpt: "${base}/vae/ultratex_flux2_vae_fp32.safetensors",
+        empty_prompt_ckpt: "${base}/embeddings/flux-2-klein-9b_empty_prompt.safetensors",
+        albedo_lora_ckpt: "${base}/loras/ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors",
+        mr_lora_ckpt: "${base}/loras/ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors",
+    }
+}
+
+pub struct TexturedMesh {
+    pub verts: Vec<f32>,    // [V * 3]
+    pub normals: Vec<f32>,  // [V * 3]
+    pub uvs: Vec<f32>,      // [V * 2] in [0, 1] (top-left origin = v_tex, flipped to 1-v on glTF export if needed)
+    pub faces: Vec<i32>,    // [F * 3]
+}
+
+@derive(Show)
+pub struct UltraTexBenchStats {
+    pub prep_mesh_ms: f64,
+    pub render_normals_ms: f64,
+    pub vae_enc_ms: f64,
+    pub dit_load_ms: f64,
+    pub albedo_diff_ms: f64,
+    pub mr_diff_ms: f64,
+    pub vae_dec_ms: f64,
+    pub bake_4k_ms: f64,
+    pub glb_write_ms: f64,
+    pub total_ms: f64,
+    pub peak_vram_mb: f64,
+    pub out_tris: u64,
+    pub out_verts: u64,
+}

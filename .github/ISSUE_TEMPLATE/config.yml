@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Read CONTRIBUTING.md (Issue-Before-Work & 100% Pure Blood Policy)
+    url: https://github.com/UwUCammie/blood3d/blob/main/CONTRIBUTING.md
+    about: Every human and AI agent must open and claim an issue before coding, and all host code must be 100% Pure Blood.

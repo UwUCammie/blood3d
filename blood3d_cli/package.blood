@@ -1,0 +1,17 @@
+Package {
+    name: "blood3d_cli"
+    entry: "blood3d_cli.main"
+    src: "src"
+    deps: [
+        Dep { name: "blood3d_core", source: .Path { path: "../blood3d_core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "blood3d_rocm", source: .Path { path: "../blood3d_rocm" }, allow_ffi: true }
+        Dep { name: "blood3d_rig", source: .Path { path: "../blood3d_rig" }, allow_ffi: true }
+        Dep { name: "blood_infer", source: .Path { path: "../crates/blood_infer" }, allow_ffi: true, caps: [.Clock, .Env, .Fs] }
+        Dep { name: "blood_vision", source: .Path { path: "../crates/blood_vision" }, allow_ffi: true, caps: [.Clock, .Env, .Fs] }
+        Dep { name: "blood_pixal3d", source: .Path { path: "../crates/blood_pixal3d" }, allow_ffi: true, caps: [.Clock, .Env, .Fs] }
+        Dep { name: "blood_ultratex", source: .Path { path: "../crates/blood_ultratex" }, allow_ffi: true, caps: [.Clock, .Env, .Fs] }
+        Dep { name: "pf_cuda", source: .Path { path: "../crates/pf_cuda" }, allow_ffi: true, caps: [.Clock, .Env, .Fs] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

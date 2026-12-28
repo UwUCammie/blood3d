@@ -1,0 +1,10 @@
+namespace pf_tensor
+
+test "tensor numel and dtype sizes compute accurately" {
+    let dummy = pf_cuda.GpuSlice { ptr: 0u64, bytes: 0u64 }
+    let t = Tensor { data: dummy, dtype: .F16, d0: 4u64, d1: 1280u64, d2: 24u64, d3: 32u64, rank: 4u8 }
+    assert numel(t) == 3_932_160u64
+    assert dtype_size_bytes(.F16) == 2u64
+    assert dtype_size_bytes(.I8) == 1u64
+    assert dtype_size_bytes(.FP8E4M3) == 1u64
+}

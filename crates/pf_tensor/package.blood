@@ -1,0 +1,8 @@
+Package {
+    name: "pf_tensor"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "pf_cuda", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_kernels", allow_ffi: true, caps: [.Fs, .Clock] }
+    ]
+}

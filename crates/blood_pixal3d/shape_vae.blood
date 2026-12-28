@@ -1,0 +1,682 @@
+namespace blood_pixal3d
+
+// 100% Pure-Blood + AMD RDNA 3 (gfx1100 Wave32 HIP) Trellis2 Shape VAE Decoder!
+// Loads `trellis_2_shape_vae_bf16.safetensors` cleanly as two independent linear structs:
+//   1. `TrellisStructDecoder` (~360 MiB VRAM): 16^3 x 8 -> 64^3 dense occupancy logits -> 64^3 & 32^3 coords!
+//   2. `TrellisShapeDecoder`  (~680 MiB VRAM): sparse 32^3/64^3 x 32 -> 4x sparse subdivision (up to 1024^3) ->
+//      exact `flexible_dual_grid_to_mesh` -> watertight Y-up `RawMesh3D`!
+// ZERO Python, ZERO PyTorch!
+
+@derive(Copy, Eq, Show)
+pub struct DenseResBlock3d {
+    pub norm1_w: pf_cuda.GpuSlice,
+    pub norm1_b: pf_cuda.GpuSlice,
+    pub conv1_w: pf_cuda.GpuSlice, // [Cout, 27, Cin] BF16
+    pub conv1_b: pf_cuda.GpuSlice,
+    pub norm2_w: pf_cuda.GpuSlice,
+    pub norm2_b: pf_cuda.GpuSlice,
+    pub conv2_w: pf_cuda.GpuSlice, // [Cout, 27, Cout] BF16
+    pub conv2_b: pf_cuda.GpuSlice,
+    pub ch: i32,
+}
+
+pub linear struct TrellisStructDecoder {
+    priv arena: pf_cuda.VramArena,
+    pub in_w: pf_cuda.GpuSlice,    // [512, 27, 8]
+    pub in_b: pf_cuda.GpuSlice,
+    pub mid0: DenseResBlock3d,
+    pub mid1: DenseResBlock3d,
+    pub b0: DenseResBlock3d,
+    pub b1: DenseResBlock3d,
+    pub up0_w: pf_cuda.GpuSlice,   // [1024, 27, 512]
+    pub up0_b: pf_cuda.GpuSlice,
+    pub b3: DenseResBlock3d,
+    pub b4: DenseResBlock3d,
+    pub up1_w: pf_cuda.GpuSlice,   // [256, 27, 128]
+    pub up1_b: pf_cuda.GpuSlice,
+    pub b6: DenseResBlock3d,
+    pub b7: DenseResBlock3d,
+    pub out_norm_w: pf_cuda.GpuSlice,
+    pub out_norm_b: pf_cuda.GpuSlice,
+    pub out_w: pf_cuda.GpuSlice,   // [1, 27, 32]
+    pub out_b: pf_cuda.GpuSlice,
+}
+
+pub fn destroy_struct_decoder(move d: TrellisStructDecoder) needs { pf_cuda.CudaApi } {
+    let TrellisStructDecoder { arena, .. } = move d
+    pf_cuda.arena_destroy(move arena)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SparseConvNeXtBlk {
+    pub conv_w: pf_cuda.GpuSlice,  // [C, 27, C] BF16 (already Co,Kw,Kh,Kd,Ci in checkpoint!)
+    pub conv_b: pf_cuda.GpuSlice,
+    pub norm_w: pf_cuda.GpuSlice,
+    pub norm_b: pf_cuda.GpuSlice,
+    pub mlp0_w: pf_cuda.GpuSlice,  // [4C, C]
+    pub mlp0_b: pf_cuda.GpuSlice,
+    pub mlp2_w: pf_cuda.GpuSlice,  // [C, 4C]
+    pub mlp2_b: pf_cuda.GpuSlice,
+    pub ch: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SparseUpC2SBlk {
+    pub norm1_w: pf_cuda.GpuSlice,
+    pub norm1_b: pf_cuda.GpuSlice,
+    pub conv1_w: pf_cuda.GpuSlice, // [Cout*8, 27, Cin]
+    pub conv1_b: pf_cuda.GpuSlice,
+    pub conv2_w: pf_cuda.GpuSlice, // [Cout, 27, Cout]
+    pub conv2_b: pf_cuda.GpuSlice,
+    pub subdiv_w: pf_cuda.GpuSlice,// [8, Cin]
+    pub subdiv_b: pf_cuda.GpuSlice,
+    pub cin: i32,
+    pub cout: i32,
+}
+
+pub linear struct TrellisShapeDecoder {
+    priv arena: pf_cuda.VramArena,
+    pub from_lat_w: pf_cuda.GpuSlice, // [1024, 32]
+    pub from_lat_b: pf_cuda.GpuSlice,
+    pub stage0_blks: Vec<SparseConvNeXtBlk>, // 4 x 1024
+    pub stage0_up: SparseUpC2SBlk,           // 1024 -> 512
+    pub stage1_blks: Vec<SparseConvNeXtBlk>, // 16 x 512
+    pub stage1_up: SparseUpC2SBlk,           // 512 -> 256
+    pub stage2_blks: Vec<SparseConvNeXtBlk>, // 8 x 256
+    pub stage2_up: SparseUpC2SBlk,           // 256 -> 128
+    pub stage3_blks: Vec<SparseConvNeXtBlk>, // 4 x 128
+    pub stage3_up: SparseUpC2SBlk,           // 128 -> 64
+    pub out_w: pf_cuda.GpuSlice,             // [7, 64]
+    pub out_b: pf_cuda.GpuSlice,
+}
+
+pub fn destroy_shape_decoder(move d: TrellisShapeDecoder) needs { pf_cuda.CudaApi } {
+    let TrellisShapeDecoder { arena, .. } = move d
+    pf_cuda.arena_destroy(move arena)
+}
+
+priv fn sv_load_conv3d_odhw_i(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    name: str,
+    cout: i32,
+    cin: i32,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen = pf_safetensors.tensor_byte_len(info)
+    let elems = cout.to_u64() * cin.to_u64() * 27u64
+    let st = pf_cuda.compute_stream()
+    pf_cuda.arena_reset(mut tmp)
+    let raw = try { pf_cuda.arena_alloc(mut tmp, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let oihw = if info.dtype == .BF16 {
+        raw
+    } else {
+        let cv = try { pf_cuda.arena_alloc(mut tmp, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+        if info.dtype == .F32 {
+            try { pf_kernels.f32_to_bf16(raw, cv, elems, st)? } catch { e => fail .Kernel(move e) }
+        } else {
+            try { pf_kernels.f16_to_bf16(raw, cv, elems, st)? } catch { e => fail .Kernel(move e) }
+        }
+        cv
+    }
+    let dst = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.oihw_to_ohwi_gen(oihw, dst, cout, cin, 27i32, st)? } catch { e => fail .Kernel(move e) }
+    dst
+}
+
+priv fn sv_load_dense_res(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    prefix: str,
+    ch: i32,
+) -> DenseResBlock3d needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    DenseResBlock3d {
+        norm1_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm1.weight")?,
+        norm1_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm1.bias")?,
+        conv1_w: sv_load_conv3d_odhw_i(hdr, mapped, mut arena, mut tmp, "${prefix}.conv1.weight", ch, ch)?,
+        conv1_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.conv1.bias")?,
+        norm2_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm2.weight")?,
+        norm2_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm2.bias")?,
+        conv2_w: sv_load_conv3d_odhw_i(hdr, mapped, mut arena, mut tmp, "${prefix}.conv2.weight", ch, ch)?,
+        conv2_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.conv2.bias")?,
+        ch,
+    }
+}
+
+pub fn load_struct_decoder(vae_path: str) -> TrellisStructDecoder needs { std.sys.Fs, pf_cuda.CudaApi } fails { Pixal3DError } {
+    let hdr = try { pf_safetensors.read_header_from_file(vae_path)? } catch { e => fail .Safetensors(move e) }
+    let mapped = try { pf_cuda.mmap_open(vae_path)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+
+    let arena = try { pf_cuda.arena_create(384u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    errdefer pf_cuda.arena_destroy(move arena)
+    let tmp = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move tmp)
+
+    let in_w = sv_load_conv3d_odhw_i(hdr, mapped, mut arena, mut tmp, "struct_dec.input_layer.weight", 512i32, 8i32)?
+    let in_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "struct_dec.input_layer.bias")?
+    let mid0 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.middle_block.0", 512i32)?
+    let mid1 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.middle_block.1", 512i32)?
+    let b0 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.0", 512i32)?
+    let b1 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.1", 512i32)?
+    let up0_w = sv_load_conv3d_odhw_i(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.2.conv.weight", 1024i32, 512i32)?
+    let up0_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.2.conv.bias")?
+    let b3 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.3", 128i32)?
+    let b4 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.4", 128i32)?
+    let up1_w = sv_load_conv3d_odhw_i(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.5.conv.weight", 256i32, 128i32)?
+    let up1_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.5.conv.bias")?
+    let b6 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.6", 32i32)?
+    let b7 = sv_load_dense_res(hdr, mapped, mut arena, mut tmp, "struct_dec.blocks.7", 32i32)?
+    let out_norm_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "struct_dec.out_layer.0.weight")?
+    let out_norm_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "struct_dec.out_layer.0.bias")?
+    let out_w = sv_load_conv3d_odhw_i(hdr, mapped, mut arena, mut tmp, "struct_dec.out_layer.2.weight", 1i32, 32i32)?
+    let out_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "struct_dec.out_layer.2.bias")?
+    pf_cuda.sync()
+
+    TrellisStructDecoder {
+        arena: move arena, in_w, in_b, mid0, mid1, b0, b1, up0_w, up0_b,
+        b3, b4, up1_w, up1_b, b6, b7, out_norm_w, out_norm_b, out_w, out_b,
+    }
+}
+
+priv fn sv_run_dense_res(
+    blk: DenseResBlock3d,
+    x: pf_cuda.GpuSlice,
+    tmp: pf_cuda.GpuSlice,
+    res_dim: i32,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let n_vox = res_dim * res_dim * res_dim
+    try { pf_kernels.layernorm_bf16(x, blk.norm1_w.ptr, blk.norm1_b.ptr, tmp, n_vox, blk.ch, 1e-5f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(tmp, 0u64, tmp, n_vox, blk.ch, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    // Need separate output buffer so we don't overwrite x before residual add -> use second half of tmp!
+    let half_b = n_vox.to_u64() * blk.ch.to_u64() * 2u64
+    let h1 = pf_cuda.GpuSlice { ptr: tmp.ptr + pf_cuda.align_up(half_b, 256u64), bytes: half_b }
+    try { pf_kernels.dense_conv3d_bf16(tmp, blk.conv1_w, blk.conv1_b.ptr, 0u64, h1, res_dim, res_dim, res_dim, blk.ch, blk.ch, 3i32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.layernorm_bf16(h1, blk.norm2_w.ptr, blk.norm2_b.ptr, tmp, n_vox, blk.ch, 1e-5f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(tmp, 0u64, tmp, n_vox, blk.ch, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.dense_conv3d_bf16(tmp, blk.conv2_w, blk.conv2_b.ptr, x.ptr, x, res_dim, res_dim, res_dim, blk.ch, blk.ch, 3i32, stream)? } catch { e => fail .Kernel(move e) }
+}
+
+priv fn bf16_bits_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+/// Decodes `[4096, 8]` BF16 structure latent -> `(coords_32_xyz, coords_64_xyz)` active voxel coordinates!
+pub fn decode_structure_coords(
+    dec: view TrellisStructDecoder,
+    ss_lat_16_bf16: pf_cuda.GpuSlice,
+    mut work: pf_cuda.VramArena,
+    stream: u64,
+) -> (Vec<i32>, Vec<i32>) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    pf_cuda.arena_reset(mut work)
+    let b16_512 = 4096u64 * 512u64 * 2u64
+    let b16_1024 = 4096u64 * 1024u64 * 2u64
+    let b32_128 = 32768u64 * 128u64 * 2u64
+    let b32_256 = 32768u64 * 256u64 * 2u64
+    let b64_32 = 262144u64 * 32u64 * 2u64
+
+    let buf_a = try { pf_cuda.arena_alloc(mut work, b64_32)? } catch { e => fail .Cuda(move e) }
+    let buf_b = try { pf_cuda.arena_alloc(mut work, b32_256)? } catch { e => fail .Cuda(move e) }
+    let buf_tmp = try { pf_cuda.arena_alloc(mut work, b64_32 * 2u64 + 1024u64)? } catch { e => fail .Cuda(move e) }
+
+    // 16^3 x 8 -> 16^3 x 512
+    let x16 = pf_cuda.GpuSlice { ptr: buf_a.ptr, bytes: b16_512 }
+    try { pf_kernels.dense_conv3d_bf16(ss_lat_16_bf16, dec.in_w, dec.in_b.ptr, 0u64, x16, 16i32, 16i32, 16i32, 8i32, 512i32, 3i32, stream)? } catch { e => fail .Kernel(move e) }
+    sv_run_dense_res(dec.mid0, x16, buf_tmp, 16i32, stream)?
+    sv_run_dense_res(dec.mid1, x16, buf_tmp, 16i32, stream)?
+    sv_run_dense_res(dec.b0, x16, buf_tmp, 16i32, stream)?
+    sv_run_dense_res(dec.b1, x16, buf_tmp, 16i32, stream)?
+
+    // Upsample 16^3 -> 32^3 x 128
+    let up0_out = pf_cuda.GpuSlice { ptr: buf_b.ptr, bytes: b16_1024 }
+    try { pf_kernels.dense_conv3d_bf16(x16, dec.up0_w, dec.up0_b.ptr, 0u64, up0_out, 16i32, 16i32, 16i32, 512i32, 1024i32, 3i32, stream)? } catch { e => fail .Kernel(move e) }
+    let x32 = pf_cuda.GpuSlice { ptr: buf_a.ptr, bytes: b32_128 }
+    try { pf_kernels.pixel_shuffle_3d_bf16(up0_out, x32, 16i32, 16i32, 16i32, 128i32, stream)? } catch { e => fail .Kernel(move e) }
+    sv_run_dense_res(dec.b3, x32, buf_tmp, 32i32, stream)?
+    sv_run_dense_res(dec.b4, x32, buf_tmp, 32i32, stream)?
+
+    // Upsample 32^3 -> 64^3 x 32
+    let up1_out = pf_cuda.GpuSlice { ptr: buf_b.ptr, bytes: b32_256 }
+    try { pf_kernels.dense_conv3d_bf16(x32, dec.up1_w, dec.up1_b.ptr, 0u64, up1_out, 32i32, 32i32, 32i32, 128i32, 256i32, 3i32, stream)? } catch { e => fail .Kernel(move e) }
+    let x64 = pf_cuda.GpuSlice { ptr: buf_a.ptr, bytes: b64_32 }
+    try { pf_kernels.pixel_shuffle_3d_bf16(up1_out, x64, 32i32, 32i32, 32i32, 32i32, stream)? } catch { e => fail .Kernel(move e) }
+    sv_run_dense_res(dec.b6, x64, buf_tmp, 64i32, stream)?
+    sv_run_dense_res(dec.b7, x64, buf_tmp, 64i32, stream)?
+
+    // out_layer: LN(32) -> SiLU -> Conv3d(32 -> 1)
+    try { pf_kernels.layernorm_bf16(x64, dec.out_norm_w.ptr, dec.out_norm_b.ptr, buf_tmp, 262144i32, 32i32, 1e-5f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(buf_tmp, 0u64, buf_tmp, 262144i32, 32i32, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    let logits_g = pf_cuda.GpuSlice { ptr: buf_b.ptr, bytes: 262144u64 * 2u64 }
+    try { pf_kernels.dense_conv3d_bf16(buf_tmp, dec.out_w, dec.out_b.ptr, 0u64, logits_g, 64i32, 64i32, 64i32, 32i32, 1i32, 3i32, stream)? } catch { e => fail .Kernel(move e) }
+    pf_cuda.sync()
+
+    let raw_bytes: Vec<u8> = Vec.with_capacity(262144u64 * 2u64)
+    for _ in 0u64..(262144u64 * 2u64) { raw_bytes.push(0u8) }
+    try { pf_cuda.copy_d2h_bytes(mut raw_bytes.items.slice_mut(0u64, 262144u64 * 2u64), logits_g)? } catch { e => fail .Cuda(move e) }
+
+    // Extract active 64^3 coords & 2x2x2 max-pooled 32^3 coords (matching VaeDecodeStructureTrellis2!)
+    let occ32: Vec<u8> = Vec.with_capacity(32768u64)
+    for _ in 0u64..32768u64 { occ32.push(0u8) }
+    let coords_64: Vec<i32> = []
+    for x in 0i32..64i32 {
+        for y in 0i32..64i32 {
+            for z in 0i32..64i32 {
+                let idx = ((x * 64i32 + y) * 64i32 + z).to_u64()
+                let lo = raw_bytes[idx * 2u64].to_u16()
+                let hi = raw_bytes[idx * 2u64 + 1u64].to_u16()
+                let v = bf16_bits_to_f32(lo | (hi << 8u16))
+                if v > 0.0f32 {
+                    coords_64.push(x); coords_64.push(y); coords_64.push(z)
+                    let c32 = (((x >> 1i32) * 32i32 + (y >> 1i32)) * 32i32 + (z >> 1i32)).to_u64()
+                    occ32[c32] = 1u8
+                }
+            }
+        }
+    }
+    let coords_32: Vec<i32> = []
+    for x in 0i32..32i32 {
+        for y in 0i32..32i32 {
+            for z in 0i32..32i32 {
+                let idx = ((x * 32i32 + y) * 32i32 + z).to_u64()
+                if occ32[idx] != 0u8 {
+                    coords_32.push(x); coords_32.push(y); coords_32.push(z)
+                }
+            }
+        }
+    }
+    (move coords_32, move coords_64)
+}
+
+// ============================================================================
+// Sparse Shape Decoder (`shape_dec`: 32^3 or 64^3 -> 4x SubMConv3d Subdiv -> Mesh!)
+// ============================================================================
+
+priv fn sv_load_cnext_stage(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    stage: i32,
+    count: i32,
+    ch: i32,
+) -> Vec<SparseConvNeXtBlk> needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let out: Vec<SparseConvNeXtBlk> = Vec.with_capacity(count.to_u64())
+    for i in 0i32..count {
+        let p = "shape_dec.blocks.${stage}.${i}"
+        out.push(SparseConvNeXtBlk {
+            conv_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.conv.weight")?,
+            conv_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.conv.bias")?,
+            norm_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm.weight")?,
+            norm_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm.bias")?,
+            mlp0_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.0.weight")?,
+            mlp0_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.0.bias")?,
+            mlp2_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.2.weight")?,
+            mlp2_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.2.bias")?,
+            ch,
+        })
+    }
+    out
+}
+
+priv fn sv_load_up_blk(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    stage: i32,
+    idx: i32,
+    cin: i32,
+    cout: i32,
+) -> SparseUpC2SBlk needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let p = "shape_dec.blocks.${stage}.${idx}"
+    SparseUpC2SBlk {
+        norm1_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm1.weight")?,
+        norm1_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm1.bias")?,
+        conv1_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.conv1.weight")?,
+        conv1_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.conv1.bias")?,
+        conv2_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.conv2.weight")?,
+        conv2_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.conv2.bias")?,
+        subdiv_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.to_subdiv.weight")?,
+        subdiv_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.to_subdiv.bias")?,
+        cin,
+        cout,
+    }
+}
+
+pub fn load_shape_decoder(vae_path: str) -> TrellisShapeDecoder needs { std.sys.Fs, pf_cuda.CudaApi } fails { Pixal3DError } {
+    let hdr = try { pf_safetensors.read_header_from_file(vae_path)? } catch { e => fail .Safetensors(move e) }
+    let mapped = try { pf_cuda.mmap_open(vae_path)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+
+    let arena = try { pf_cuda.arena_create(1152u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    errdefer pf_cuda.arena_destroy(move arena)
+    let tmp = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move tmp)
+
+    let from_lat_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "shape_dec.from_latent.weight")?
+    let from_lat_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "shape_dec.from_latent.bias")?
+    let stage0_blks = sv_load_cnext_stage(hdr, mapped, mut arena, mut tmp, 0i32, 4i32, 1024i32)?
+    let stage0_up = sv_load_up_blk(hdr, mapped, mut arena, mut tmp, 0i32, 4i32, 1024i32, 512i32)?
+    let stage1_blks = sv_load_cnext_stage(hdr, mapped, mut arena, mut tmp, 1i32, 16i32, 512i32)?
+    let stage1_up = sv_load_up_blk(hdr, mapped, mut arena, mut tmp, 1i32, 16i32, 512i32, 256i32)?
+    let stage2_blks = sv_load_cnext_stage(hdr, mapped, mut arena, mut tmp, 2i32, 8i32, 256i32)?
+    let stage2_up = sv_load_up_blk(hdr, mapped, mut arena, mut tmp, 2i32, 8i32, 256i32, 128i32)?
+    let stage3_blks = sv_load_cnext_stage(hdr, mapped, mut arena, mut tmp, 3i32, 4i32, 128i32)?
+    let stage3_up = sv_load_up_blk(hdr, mapped, mut arena, mut tmp, 3i32, 4i32, 128i32, 64i32)?
+    let out_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "shape_dec.output_layer.weight")?
+    let out_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "shape_dec.output_layer.bias")?
+    pf_cuda.sync()
+
+    TrellisShapeDecoder {
+        arena: move arena, from_lat_w, from_lat_b,
+        stage0_blks, stage0_up, stage1_blks, stage1_up,
+        stage2_blks, stage2_up, stage3_blks, stage3_up,
+        out_w, out_b,
+    }
+}
+
+priv fn next_pow2_u32(n: i32) -> u32 {
+    let cap: u32 = 1024u32
+    let need: u32 = (n.to_u32()) * 2u32 + 64u32
+    while cap < need { cap = cap << 1u32 }
+    cap
+}
+
+priv fn sv_run_sparse_stage(
+    blks: [SparseConvNeXtBlk],
+    up: SparseUpC2SBlk,
+    x_feats: pf_cuda.GpuSlice,   // [N, cin] BF16 (in arena_cur)
+    cur_coords: [i32],           // [N * 3] host
+    cur_res: i32,
+    mut work: pf_cuda.VramArena,
+    mut dst_arena: pf_cuda.VramArena, // holds returned (new_feats, new_coords)
+    stream: u64,
+) -> (pf_cuda.GpuSlice, Vec<i32>) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    pf_cuda.arena_reset(mut work)
+    let n = (cur_coords.len() / 3u64).to_i32()
+    let nu = n.to_u64()
+    let cin = up.cin
+    let cout = up.cout
+
+    // Upload coords & build O(1) GPU sparse hash table for this resolution ONCE!
+    let d_coords = try { pf_cuda.arena_alloc(mut work, nu * 3u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+    p3_upload_i32(d_coords, cur_coords)?
+    let cap = next_pow2_u32(n)
+    let h_keys = try { pf_cuda.arena_alloc(mut work, cap.to_u64() * 8u64)? } catch { e => fail .Cuda(move e) }
+    let h_vals = try { pf_cuda.arena_alloc(mut work, cap.to_u64() * 4u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.sparse_hash_build(d_coords, n, cur_res, cur_res, cur_res, h_keys, h_vals, cap, stream)? } catch { e => fail .Kernel(move e) }
+
+    // Scratch for SparseConvNeXt blocks
+    let h_buf = try { pf_cuda.arena_alloc(mut work, nu * cin.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let mlp_buf = try { pf_cuda.arena_alloc(mut work, nu * (cin * 4i32).to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    for bi in 0u64..blks.len() {
+        let blk = blks[bi]
+        try { pf_kernels.sparse_subm_conv3d_bf16(x_feats, d_coords, h_keys, h_vals, cap, blk.conv_w, blk.conv_b.ptr, h_buf, n, cur_res, cur_res, cur_res, cin, cin, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.layernorm_bf16(h_buf, blk.norm_w.ptr, blk.norm_b.ptr, h_buf, n, cin, 1e-6f32, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm_bf16_bias(h_buf, blk.mlp0_w, blk.mlp0_b.ptr, 0u64, mlp_buf, n, cin * 4i32, cin, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.silu_or_add_bcast_bf16(mlp_buf, 0u64, mlp_buf, n, cin * 4i32, true, false, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm_bf16_bias(mlp_buf, blk.mlp2_w, blk.mlp2_b.ptr, x_feats.ptr, x_feats, n, cin, cin * 4i32, true, 1.0f32)? } catch { e => fail .Cuda(move e) }
+    }
+
+    // SparseResBlockC2S3d:
+    // 1. Predict 8-way subdivision logits -> read to CPU & build active child coords + flat_idx
+    let sub_g = pf_cuda.GpuSlice { ptr: mlp_buf.ptr, bytes: nu * 8u64 * 2u64 }
+    try { pf_cuda.gemm_bf16_bias(x_feats, up.subdiv_w, up.subdiv_b.ptr, 0u64, sub_g, n, 8i32, cin, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    pf_cuda.sync()
+    let sub_bytes: Vec<u8> = Vec.with_capacity(nu * 16u64)
+    for _ in 0u64..(nu * 16u64) { sub_bytes.push(0u8) }
+    try { pf_cuda.copy_d2h_bytes(mut sub_bytes.items.slice_mut(0u64, nu * 16u64), sub_g)? } catch { e => fail .Cuda(move e) }
+
+    let flat_idx: Vec<i32> = []
+    let new_coords: Vec<i32> = []
+    for i in 0u64..nu {
+        let bx = cur_coords[i * 3u64 + 0u64] * 2i32
+        let by = cur_coords[i * 3u64 + 1u64] * 2i32
+        let bz = cur_coords[i * 3u64 + 2u64] * 2i32
+        for s in 0i32..8i32 {
+            let p = (i * 8u64 + s.to_u64()) * 2u64
+            let v = bf16_bits_to_f32(sub_bytes[p].to_u16() | (sub_bytes[p + 1u64].to_u16() << 8u16))
+            if v > 0.0f32 {
+                flat_idx.push((i.to_i32()) * 8i32 + s)
+                new_coords.push(bx + (s & 1i32))
+                new_coords.push(by + ((s >> 1i32) & 1i32))
+                new_coords.push(bz + ((s >> 2i32) & 1i32))
+            }
+        }
+    }
+    let m = flat_idx.len().to_i32()
+    if m == 0i32 { fail .InvalidConfig("sparse subdivision produced 0 voxels at res=${cur_res}") }
+    let mu = m.to_u64()
+
+    // 2. norm1 -> SiLU -> conv1(cin -> cout * 8) [NOTE: cout*8 == 4*cin -> fits directly in mlp_buf!]
+    try { pf_kernels.layernorm_bf16(x_feats, up.norm1_w.ptr, up.norm1_b.ptr, h_buf, n, cin, 1e-6f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(h_buf, 0u64, h_buf, n, cin, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.sparse_subm_conv3d_bf16(h_buf, d_coords, h_keys, h_vals, cap, up.conv1_w, up.conv1_b.ptr, mlp_buf, n, cur_res, cur_res, cur_res, cin, cout * 8i32, stream)? } catch { e => fail .Kernel(move e) }
+
+    // 3. Gather active child features & skip features into fresh dst_arena (and tmp in work!)
+    pf_cuda.arena_reset(mut dst_arena)
+    let out_feats = try { pf_cuda.arena_alloc(mut dst_arena, mu * cout.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+
+    let d_fidx = try { pf_cuda.arena_alloc(mut work, mu * 4u64)? } catch { e => fail .Cuda(move e) }
+    p3_upload_i32(d_fidx, flat_idx.view_of())?
+    let h_sub = try { pf_cuda.arena_alloc(mut work, mu * cout.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let skip_sub = try { pf_cuda.arena_alloc(mut work, mu * (cin / 8i32).to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.sparse_subdiv_gather_bf16(mlp_buf, d_fidx, h_sub, m, cout, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.sparse_subdiv_gather_bf16(x_feats, d_fidx, skip_sub, m, cin / 8i32, stream)? } catch { e => fail .Kernel(move e) }
+
+    // 4. Build fine-resolution GPU hash table on new_coords (res * 2), run norm2(non-affine) -> SiLU -> conv2 + skip!
+    let next_res = cur_res * 2i32
+    let d_ncoords = try { pf_cuda.arena_alloc(mut work, mu * 3u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+    p3_upload_i32(d_ncoords, new_coords.view_of())?
+    let ncap = next_pow2_u32(m)
+    let nh_keys = try { pf_cuda.arena_alloc(mut work, ncap.to_u64() * 8u64)? } catch { e => fail .Cuda(move e) }
+    let nh_vals = try { pf_cuda.arena_alloc(mut work, ncap.to_u64() * 4u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.sparse_hash_build(d_ncoords, m, next_res, next_res, next_res, nh_keys, nh_vals, ncap, stream)? } catch { e => fail .Kernel(move e) }
+
+    try { pf_kernels.layernorm_bf16(h_sub, 0u64, 0u64, h_sub, m, cout, 1e-6f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(h_sub, 0u64, h_sub, m, cout, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.sparse_subm_conv3d_bf16(h_sub, d_ncoords, nh_keys, nh_vals, ncap, up.conv2_w, up.conv2_b.ptr, out_feats, m, next_res, next_res, next_res, cout, cout, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.sparse_skip_add_bf16(out_feats, skip_sub, m, cout, cin / 8i32, stream)? } catch { e => fail .Kernel(move e) }
+    pf_cuda.sync()
+
+    (out_feats, move new_coords)
+}
+
+/// Denormalizes `[N, 32]` F32/BF16 latent using exact Trellis2ShapeSLAT `(mean, std)` on CPU -> BF16 bytes.
+pub fn denormalize_shape_slat_to_bf16_bytes(lat_f32: [f32], n_tok: i32) -> Vec<u8> {
+    let mean = shape_slat_mean()
+    let sd = shape_slat_std()
+    let nu = n_tok.to_u64()
+    let b = std.bytes.Bytes.with_capacity(nu * 32u64 * 2u64)
+    for i in 0u64..nu {
+        for c in 0u64..32u64 {
+            let v = lat_f32[i * 32u64 + c] * sd[c] + mean[c]
+            let bits = std.f32.to_bits(v)
+            let bf = ((bits + 0x7FFFu32 + ((bits >> 16u32) & 1u32)) >> 16u32).to_u16()
+            b.push_u16_le(bf)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Cascade-upsamples 32^3 shape latent -> deduplicated 64^3 (target_res=1024) sparse coordinates!
+pub fn upsample_shape_coords_512_to_1024(
+    dec: view TrellisShapeDecoder,
+    slat_denorm_bf16_bytes: [u8],
+    coords_32: [i32],
+    target_res: i32,
+    stream: u64,
+) -> Vec<i32> needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let n0 = (coords_32.len() / 3u64).to_i32()
+    let work = try { pf_cuda.arena_create(2048u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move work)
+    let ping = try { pf_cuda.arena_create(384u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move ping)
+    let pong = try { pf_cuda.arena_create(384u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move pong)
+
+    let d_in = try { pf_cuda.arena_alloc(mut pong, slat_denorm_bf16_bytes.len())? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.copy_h2d_bytes(d_in, slat_denorm_bf16_bytes)? } catch { e => fail .Cuda(move e) }
+    let x0 = try { pf_cuda.arena_alloc(mut ping, n0.to_u64() * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.gemm_bf16_bias(d_in, dec.from_lat_w, dec.from_lat_b.ptr, 0u64, x0, n0, 1024i32, 32i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+
+    let (x1, c64) = sv_run_sparse_stage(dec.stage0_blks.view_of(), dec.stage0_up, x0, coords_32, 32i32, mut work, mut pong, stream)?
+    let (x2, c128) = sv_run_sparse_stage(dec.stage1_blks.view_of(), dec.stage1_up, x1, c64.view_of(), 64i32, mut work, mut ping, stream)?
+    let (x3, c256) = sv_run_sparse_stage(dec.stage2_blks.view_of(), dec.stage2_up, x2, c128.view_of(), 128i32, mut work, mut pong, stream)?
+    let (_x4, c512) = sv_run_sparse_stage(dec.stage3_blks.view_of(), dec.stage3_up, x3, c256.view_of(), 256i32, mut work, mut ping, stream)?
+
+    // Exact Pixal3D _quantize_unique(hr_coords, lr=512, hr=target_res, pixal3d_mode=True)
+    let grid_res = target_res / 16i32
+    let scale = (grid_res - 1i32).to_f64() / 512.0
+    let m512 = c512.len() / 3u64
+    let keys: Vec<u64> = Vec.with_capacity(m512)
+    let gr64 = grid_res.to_u64()
+    for i in 0u64..m512 {
+        let qx = std.f64.floor((c512[i * 3u64 + 0u64].to_f64() + 0.5) * scale + 0.5).to_i32()
+        let qy = std.f64.floor((c512[i * 3u64 + 1u64].to_f64() + 0.5) * scale + 0.5).to_i32()
+        let qz = std.f64.floor((c512[i * 3u64 + 2u64].to_f64() + 0.5) * scale + 0.5).to_i32()
+        let cx = if qx < 0i32 { 0i32 } else if qx >= grid_res { grid_res - 1i32 } else { qx }
+        let cy = if qy < 0i32 { 0i32 } else if qy >= grid_res { grid_res - 1i32 } else { qy }
+        let cz = if qz < 0i32 { 0i32 } else if qz >= grid_res { grid_res - 1i32 } else { qz }
+        keys.push((cx.to_u64() * gr64 + cy.to_u64()) * gr64 + cz.to_u64())
+    }
+    keys.sort()
+    let out_coords: Vec<i32> = []
+    for i in 0u64..keys.len() {
+        if i > 0u64 && keys[i] == keys[i - 1u64] { continue }
+        let k = keys[i]
+        let cz = (k % gr64).to_i32()
+        let rem = k / gr64
+        let cy = (rem % gr64).to_i32()
+        let cx = (rem / gr64).to_i32()
+        out_coords.push(cx); out_coords.push(cy); out_coords.push(cz)
+    }
+    out_coords
+}
+
+/// Decodes final sparse shape latent (`64^3` -> `1024^3`) into a watertight Y-up `RawMesh3D`
+/// using exact Trellis2 `FlexiDualGridVaeDecoder` + `flexible_dual_grid_to_mesh`!
+pub fn decode_shape_slat_to_mesh(
+    dec: view TrellisShapeDecoder,
+    slat_denorm_bf16_bytes: [u8],
+    coords_in: [i32],
+    coord_res: i32,
+    stream: u64,
+) -> RawMesh3D needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let n0 = (coords_in.len() / 3u64).to_i32()
+    let work = try { pf_cuda.arena_create(2560u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move work)
+    let ping = try { pf_cuda.arena_create(512u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move ping)
+    let pong = try { pf_cuda.arena_create(512u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move pong)
+
+    let d_in = try { pf_cuda.arena_alloc(mut pong, slat_denorm_bf16_bytes.len())? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.copy_h2d_bytes(d_in, slat_denorm_bf16_bytes)? } catch { e => fail .Cuda(move e) }
+    let x0 = try { pf_cuda.arena_alloc(mut ping, n0.to_u64() * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.gemm_bf16_bias(d_in, dec.from_lat_w, dec.from_lat_b.ptr, 0u64, x0, n0, 1024i32, 32i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+
+    let (x1, c1) = sv_run_sparse_stage(dec.stage0_blks.view_of(), dec.stage0_up, x0, coords_in, coord_res, mut work, mut pong, stream)?
+    let (x2, c2) = sv_run_sparse_stage(dec.stage1_blks.view_of(), dec.stage1_up, x1, c1.view_of(), coord_res * 2i32, mut work, mut ping, stream)?
+    let (x3, c3) = sv_run_sparse_stage(dec.stage2_blks.view_of(), dec.stage2_up, x2, c2.view_of(), coord_res * 4i32, mut work, mut pong, stream)?
+    let (x4, c4) = sv_run_sparse_stage(dec.stage3_blks.view_of(), dec.stage3_up, x3, c3.view_of(), coord_res * 8i32, mut work, mut ping, stream)?
+
+    let m = (c4.len() / 3u64).to_i32()
+    let mu = m.to_u64()
+    pf_cuda.arena_reset(mut pong)
+    let x4_nrm = try { pf_cuda.arena_alloc(mut pong, mu * 64u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let out7 = try { pf_cuda.arena_alloc(mut pong, mu * 7u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.layernorm_bf16(x4, 0u64, 0u64, x4_nrm, m, 64i32, 1e-5f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_cuda.gemm_bf16_bias(x4_nrm, dec.out_w, dec.out_b.ptr, 0u64, out7, m, 7i32, 64i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    pf_cuda.sync()
+
+    let out_bytes: Vec<u8> = Vec.with_capacity(mu * 14u64)
+    for _ in 0u64..(mu * 14u64) { out_bytes.push(0u8) }
+    try { pf_cuda.copy_d2h_bytes(mut out_bytes.items.slice_mut(0u64, mu * 14u64), out7)? } catch { e => fail .Cuda(move e) }
+
+    // Exact flexible_dual_grid_to_mesh (aabb=[-0.5, 0.5]^3, grid_size = coord_res * 16)
+    let grid_res = (coord_res * 16i32).to_u64()
+    let inv_grid = 1.0f32 / (coord_res * 16i32).to_f32()
+    let vmap: Map<u64, i32> = Map.new()
+    let verts: Vec<f32> = Vec.with_capacity(mu * 3u64)
+    let split_w: Vec<f32> = Vec.with_capacity(mu)
+
+    for i in 0u64..mu {
+        let cx = c4[i * 3u64 + 0u64].to_u64()
+        let cy = c4[i * 3u64 + 1u64].to_u64()
+        let cz = c4[i * 3u64 + 2u64].to_u64()
+        let key = (cx * grid_res + cy) * grid_res + cz
+        vmap.insert(key, i.to_i32())
+
+        let base = i * 14u64
+        for a in 0u64..3u64 {
+            let f = bf16_bits_to_f32(out_bytes[base + a * 2u64].to_u16() | (out_bytes[base + a * 2u64 + 1u64].to_u16() << 8u16))
+            let sig = 1.0f32 / (1.0f32 + std.f32.exp(-f))
+            let dv = 2.0f32 * sig - 0.5f32
+            let c_coord = c4[i * 3u64 + a].to_f32()
+            verts.push((c_coord + dv) * inv_grid - 0.5f32)
+        }
+        let f6 = bf16_bits_to_f32(out_bytes[base + 12u64].to_u16() | (out_bytes[base + 13u64].to_u16() << 8u16))
+        let sp = if f6 > 20.0f32 { f6 } else { std.f32.ln(1.0f32 + std.f32.exp(f6)) }
+        split_w.push(sp)
+    }
+
+    // Exact edge_neighbor_voxel_offset for axes 0 (x), 1 (y), 2 (z)
+    let faces: Vec<i32> = []
+    for i in 0u64..mu {
+        let base = i * 14u64
+        let cx = c4[i * 3u64 + 0u64].to_u64()
+        let cy = c4[i * 3u64 + 1u64].to_u64()
+        let cz = c4[i * 3u64 + 2u64].to_u64()
+
+        for axis in 0i32..3i32 {
+            let p = base + (3i32 + axis).to_u64() * 2u64
+            let fl = bf16_bits_to_f32(out_bytes[p].to_u16() | (out_bytes[p + 1u64].to_u16() << 8u16))
+            if fl <= 0.0f32 { continue }
+
+            // 4 corners of dual quad around this edge
+            let q0 = i.to_i32()
+            let (k1, k2, k3) = if axis == 0i32 {
+                // [0,0,1], [0,1,1], [0,1,0]
+                if cy + 1u64 >= grid_res || cz + 1u64 >= grid_res { continue }
+                ((cx * grid_res + cy) * grid_res + (cz + 1u64),
+                 (cx * grid_res + (cy + 1u64)) * grid_res + (cz + 1u64),
+                 (cx * grid_res + (cy + 1u64)) * grid_res + cz)
+            } else if axis == 1i32 {
+                // [1,0,0], [1,0,1], [0,0,1]
+                if cx + 1u64 >= grid_res || cz + 1u64 >= grid_res { continue }
+                (((cx + 1u64) * grid_res + cy) * grid_res + cz,
+                 ((cx + 1u64) * grid_res + cy) * grid_res + (cz + 1u64),
+                 (cx * grid_res + cy) * grid_res + (cz + 1u64))
+            } else {
+                // [0,1,0], [1,1,0], [1,0,0]
+                if cx + 1u64 >= grid_res || cy + 1u64 >= grid_res { continue }
+                ((cx * grid_res + (cy + 1u64)) * grid_res + cz,
+                 ((cx + 1u64) * grid_res + (cy + 1u64)) * grid_res + cz,
+                 ((cx + 1u64) * grid_res + cy) * grid_res + cz)
+            }
+            let .Some(q1) = vmap.lookup(k1) else { continue }
+            let .Some(q2) = vmap.lookup(k2) else { continue }
+            let .Some(q3) = vmap.lookup(k3) else { continue }
+
+            let w02 = split_w[q0.to_u64()] * split_w[q2.to_u64()]
+            let w13 = split_w[q1.to_u64()] * split_w[q3.to_u64()]
+            if w02 > w13 {
+                faces.push(q0); faces.push(q1); faces.push(q2)
+                faces.push(q0); faces.push(q2); faces.push(q3)
+            } else {
+                faces.push(q0); faces.push(q1); faces.push(q3)
+                faces.push(q3); faces.push(q1); faces.push(q2)
+            }
+        }
+    }
+
+    RawMesh3D { verts: move verts, faces: move faces }
+}

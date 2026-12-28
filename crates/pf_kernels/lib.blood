@@ -1,0 +1,359 @@
+namespace pf_kernels
+
+// Native AMD RDNA 3 (gfx1100 Wave32) ROCm HIP Kernel Dispatchers!
+// Drop-in replacement for NVIDIA PTX kernels across pf_qwen3, pf_vae_next, pf_flux2, pf_tensor,
+// PLUS native Wave32 ConvRot-256 Regular Radix-4 Hadamard & In-Place WMMA LoRA Bypass!
+
+@derive(Eq, Show)
+pub enum KernelError {
+    LoadFailed(i32),
+    LaunchFailed(i32),
+}
+
+priv fn chk(rc: i32) fails { KernelError } {
+    if rc != 0i32 { fail .LaunchFailed(rc) }
+}
+
+pub fn load_kernel_lib(_so_path: str) -> i32 needs { pf_cuda.CudaApi } fails { KernelError } {
+    0i32
+}
+
+pub fn f32_to_bf16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n: u64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_f32_to_bf16(src.ptr, dst.ptr, n, stream))?
+}
+pub fn bf16_to_f32(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n: u64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bf16_to_f32(src.ptr, dst.ptr, n, stream))?
+}
+pub fn f32_to_f16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n: i64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_f32_to_f16(src.ptr, dst.ptr, n.to_u64(), stream))?
+}
+pub fn bf16_to_f16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n: u64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bf16_to_f16(src.ptr, dst.ptr, n, stream))?
+}
+pub fn f16_to_bf16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n: u64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_f16_to_bf16(src.ptr, dst.ptr, n, stream))?
+}
+pub fn fp8_to_bf16_scaled(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n_elems: u64, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_fp8_to_bf16_scaled(src.ptr, dst.ptr, n_elems, scale, stream))?
+}
+pub fn embed_lookup_bf16(ids: pf_cuda.GpuSlice, tbl: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, seq: i32, d: i32, is_fp8: bool, fp8_scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_embed_lookup_bf16(ids.ptr, tbl.ptr, out.ptr, seq, d, if is_fp8 { 1i32 } else { 0i32 }, fp8_scale, stream))?
+}
+pub fn qwen_tap_pack_bf16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, seq: i32, d: i32, n_taps: i32, tap_idx: i32, interleave: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_qwen_tap_pack_bf16(src.ptr, dst.ptr, seq, d, n_taps, tap_idx, if interleave { 1i32 } else { 0i32 }, stream))?
+}
+pub fn add_bias_residual_bf16(y: pf_cuda.GpuSlice, bias_ptr: u64, res_ptr: u64, gate_ptr: u64, rows: i32, d: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_add_bias_residual_bf16(y.ptr, bias_ptr, res_ptr, gate_ptr, rows, d, stream))?
+}
+pub fn add_bias_residual_f16(y: pf_cuda.GpuSlice, bias_ptr: u64, res_ptr: u64, rows: i64, d: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_add_bias_residual_f16(y.ptr, bias_ptr, res_ptr, rows, d, stream))?
+}
+pub fn gated_res_inplace_bf16(x: pf_cuda.GpuSlice, y: pf_cuda.GpuSlice, gate_ptr: u64, rows: i32, d: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_gated_res_inplace_bf16(x.ptr, y.ptr, gate_ptr, rows, d, stream))?
+}
+pub fn silu_mul_bf16(gate: pf_cuda.GpuSlice, up: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, n: u64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_silu_mul_bf16(gate.ptr, up.ptr, out.ptr, n, stream))?
+}
+pub fn gelu_bf16(x: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, n: u64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_gelu_bf16(x.ptr, out.ptr, n, stream))?
+}
+pub fn silu_or_add_bcast_bf16(a: pf_cuda.GpuSlice, b_ptr: u64, dst: pf_cuda.GpuSlice, rows: i32, d: i32, apply_silu: bool, b_is_1d: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    let flags: i32 = (if apply_silu { 1i32 } else { 0i32 }) | (if b_is_1d { 2i32 } else { 0i32 })
+    chk(pf_cuda.CudaApi.rocmk_silu_or_add_bcast_bf16(a.ptr, b_ptr, dst.ptr, rows, d, flags, stream))?
+}
+pub fn rmsnorm_bf16(x: pf_cuda.GpuSlice, w_ptr: u64, mod_scale_ptr: u64, mod_shift_ptr: u64, out: pf_cuda.GpuSlice, rows: i32, d: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_rmsnorm_bf16(x.ptr, w_ptr, mod_scale_ptr, mod_shift_ptr, out.ptr, rows, d, eps, stream))?
+}
+pub fn adaln_bf16(x: pf_cuda.GpuSlice, scale: pf_cuda.GpuSlice, shift: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, rows: i32, d: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_adaln_bf16(x.ptr, scale.ptr, shift.ptr, out.ptr, rows, d, eps, stream))?
+}
+pub fn groupnorm_silu_nhwc_f16(x: pf_cuda.GpuSlice, gamma_ptr: u64, beta_ptr: u64, out: pf_cuda.GpuSlice, batch: i32, hw: i32, c: i32, groups: i32, eps: f32, apply_silu: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_groupnorm_silu_nhwc_f16(x.ptr, gamma_ptr, beta_ptr, out.ptr, batch, hw, c, groups, eps, if apply_silu { 1i32 } else { 0i32 }, stream))?
+}
+pub fn groupnorm_silu_nhwc_bf16(x: pf_cuda.GpuSlice, gamma_ptr: u64, beta_ptr: u64, out: pf_cuda.GpuSlice, batch: i32, hw: i32, c: i32, groups: i32, eps: f32, apply_silu: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_groupnorm_silu_nhwc_bf16(x.ptr, gamma_ptr, beta_ptr, out.ptr, batch, hw, c, groups, eps, if apply_silu { 1i32 } else { 0i32 }, stream))?
+}
+
+// Rowwise INT8 + Native Wave32 ConvRot-256 Regular Radix-4 Hadamard INT8
+pub fn quant_bf16_to_i8_rowwise(x: pf_cuda.GpuSlice, q: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, m: i32, k: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_quant_bf16_to_i8_rowwise(x.ptr, q.ptr, row_scale.ptr, m, k, 0i32, stream))?
+}
+pub fn quant_bf16_to_i8_convrot256(x: pf_cuda.GpuSlice, q: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, m: i32, k: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_quant_bf16_to_i8_rowwise(x.ptr, q.ptr, row_scale.ptr, m, k, 1i32, stream))?
+}
+pub fn adaln_to_i8_rowwise(x: pf_cuda.GpuSlice, scale: pf_cuda.GpuSlice, shift: pf_cuda.GpuSlice, q: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, m: i32, d: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_adaln_to_i8_rowwise(x.ptr, scale.ptr, shift.ptr, q.ptr, row_scale.ptr, m, d, eps, 0i32, stream))?
+}
+pub fn adaln_to_i8_convrot256(x: pf_cuda.GpuSlice, scale: pf_cuda.GpuSlice, shift: pf_cuda.GpuSlice, q: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, m: i32, d: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_adaln_to_i8_rowwise(x.ptr, scale.ptr, shift.ptr, q.ptr, row_scale.ptr, m, d, eps, 1i32, stream))?
+}
+pub fn swiglu_to_bf16(attn_ptr: u64, mlp: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, m: i32, d_attn: i32, d_mlp: i32, mlp_stride: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swiglu_to_bf16(attn_ptr, mlp.ptr, out.ptr, m, d_attn, d_mlp, mlp_stride, stream))?
+}
+pub fn swiglu_to_i8_rowwise(attn_ptr: u64, mlp: pf_cuda.GpuSlice, q: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, m: i32, d_attn: i32, d_mlp: i32, mlp_stride: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swiglu_to_i8_rowwise(attn_ptr, mlp.ptr, q.ptr, row_scale.ptr, m, d_attn, d_mlp, mlp_stride, 0i32, stream))?
+}
+pub fn swiglu_to_i8_convrot256(attn_ptr: u64, mlp: pf_cuda.GpuSlice, q: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, m: i32, d_attn: i32, d_mlp: i32, mlp_stride: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swiglu_to_i8_rowwise(attn_ptr, mlp.ptr, q.ptr, row_scale.ptr, m, d_attn, d_mlp, mlp_stride, 1i32, stream))?
+}
+pub fn dequant_i32_to_bf16(acc: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, w_scale: pf_cuda.GpuSlice, bias_ptr: u64, res_ptr: u64, gate_ptr: u64, out: pf_cuda.GpuSlice, m: i32, n: i32, wsc_is_vec: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_dequant_i32_to_bf16(acc.ptr, row_scale.ptr, w_scale.ptr, bias_ptr, res_ptr, gate_ptr, out.ptr, m, n, if wsc_is_vec { 1i32 } else { 0i32 }, stream))?
+}
+pub fn gemm_i8_dequant_bf16(a_i8: pf_cuda.GpuSlice, b_i8: pf_cuda.GpuSlice, row_scale: pf_cuda.GpuSlice, w_scale: pf_cuda.GpuSlice, bias_ptr: u64, res_ptr: u64, gate_ptr: u64, out: pf_cuda.GpuSlice, m: i32, n: i32, k: i32, wsc_is_vec: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_gemm_i8_dequant_bf16(a_i8.ptr, b_i8.ptr, row_scale.ptr, w_scale.ptr, bias_ptr, res_ptr, gate_ptr, out.ptr, m, n, k, if wsc_is_vec { 1i32 } else { 0i32 }, stream))?
+}
+pub fn dequant_i8_weight_to_bf16(w_i8: pf_cuda.GpuSlice, w_sc: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, n: i32, k: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_dequant_i8_weight_to_bf16(w_i8.ptr, w_sc.ptr, dst.ptr, n, k, stream))?
+}
+
+// QK RMSNorm + RoPE & Wave32 FlashAttention-2
+pub fn qk_rmsnorm_rope_split_half_bf16(q_ptr: u64, k_ptr: u64, qw_ptr: u64, kw_ptr: u64, cos_ptr: u64, sin_ptr: u64, b: i32, s: i32, hq: i32, hkv: i32, d: i32, q_stride: i32, k_stride: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_qk_rmsnorm_rope_bf16(q_ptr, k_ptr, qw_ptr, kw_ptr, cos_ptr, sin_ptr, b, s, hq, hkv, d, q_stride, k_stride, eps, 0i32, stream))?
+}
+pub fn qk_rmsnorm_rope_pairwise_bf16(q_ptr: u64, k_ptr: u64, qw_ptr: u64, kw_ptr: u64, cos_ptr: u64, sin_ptr: u64, b: i32, s: i32, hq: i32, hkv: i32, d: i32, q_stride: i32, k_stride: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_qk_rmsnorm_rope_bf16(q_ptr, k_ptr, qw_ptr, kw_ptr, cos_ptr, sin_ptr, b, s, hq, hkv, d, q_stride, k_stride, eps, 1i32, stream))?
+}
+pub fn qk_rmsnorm_rope_pairwise_sage(q_ptr: u64, k_ptr: u64, _v_ptr: u64, qw_ptr: u64, kw_ptr: u64, cos_ptr: u64, sin_ptr: u64, b: i32, s: i32, hq: i32, hkv: i32, d: i32, q_stride: i32, k_stride: i32, _v_stride: i32, eps: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    // On gfx1100 RDNA 3 we run native BF16 Wave32 FlashAttention-2 directly without NVIDIA Sage2 FP8 packing!
+    chk(pf_cuda.CudaApi.rocmk_qk_rmsnorm_rope_bf16(q_ptr, k_ptr, qw_ptr, kw_ptr, cos_ptr, sin_ptr, b, s, hq, hkv, d, q_stride, k_stride, eps, 1i32, stream))?
+}
+pub fn flash_sdpa_bf16_hd128_lse(q_ptr: u64, k_ptr: u64, v_ptr: u64, o_ptr: u64, lse_ptr: u64, b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, qs: i32, ks: i32, vs: i32, os: i32, kv_bcast_b0: bool, valid_k_len: i32, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    let flags: i32 = if kv_bcast_b0 { 2i32 } else { 0i32 }
+    chk(pf_cuda.CudaApi.rocmk_flash_sdpa_bf16_hd128(q_ptr, k_ptr, v_ptr, o_ptr, lse_ptr, b, hq, hkv, sq, sk, qs, ks, vs, os, flags, valid_k_len, scale, stream))?
+}
+pub fn flash_sdpa_bf16_hd128(q_ptr: u64, k_ptr: u64, v_ptr: u64, o_ptr: u64, b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, qs: i32, ks: i32, vs: i32, os: i32, is_causal: bool, kv_bcast_b0: bool, valid_k_len: i32, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    let flags: i32 = (if is_causal { 1i32 } else { 0i32 }) | (if kv_bcast_b0 { 2i32 } else { 0i32 })
+    chk(pf_cuda.CudaApi.rocmk_flash_sdpa_bf16_hd128(q_ptr, k_ptr, v_ptr, o_ptr, 0u64, b, hq, hkv, sq, sk, qs, ks, vs, os, flags, valid_k_len, scale, stream))?
+}
+pub fn lse_merge_2way_bf16(oa: pf_cuda.GpuSlice, ob: pf_cuda.GpuSlice, la: pf_cuda.GpuSlice, lb: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, m: i32, d: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_lse_merge_2way_bf16(oa.ptr, ob.ptr, la.ptr, lb.ptr, out.ptr, m, d, stream))?
+}
+pub fn lse_merge_nag_bf16(o_ii: pf_cuda.GpuSlice, o_ip: pf_cuda.GpuSlice, o_in: pf_cuda.GpuSlice, l_ii: pf_cuda.GpuSlice, l_ip: pf_cuda.GpuSlice, l_in: pf_cuda.GpuSlice, out_bf16_ptr: u64, q_out_ptr: u64, row_scale_ptr: u64, m: i32, d: i32, scale: f32, tau: f32, alpha: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_lse_merge_nag_bf16(o_ii.ptr, o_ip.ptr, o_in.ptr, l_ii.ptr, l_ip.ptr, l_in.ptr, out_bf16_ptr, q_out_ptr, row_scale_ptr, m, d, scale, tau, alpha, 0i32, stream))?
+}
+pub fn lse_merge_nag_convrot256(o_ii: pf_cuda.GpuSlice, o_ip: pf_cuda.GpuSlice, o_in: pf_cuda.GpuSlice, l_ii: pf_cuda.GpuSlice, l_ip: pf_cuda.GpuSlice, l_in: pf_cuda.GpuSlice, out_bf16_ptr: u64, q_out_ptr: u64, row_scale_ptr: u64, m: i32, d: i32, scale: f32, tau: f32, alpha: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_lse_merge_nag_bf16(o_ii.ptr, o_ip.ptr, o_in.ptr, l_ii.ptr, l_ip.ptr, l_in.ptr, out_bf16_ptr, q_out_ptr, row_scale_ptr, m, d, scale, tau, alpha, 1i32, stream))?
+}
+
+// VAE, Conv, Sampling & LoRA Bypass
+pub fn oihw_to_ohwi_3x3_f16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, cout: i32, cin: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_oihw_to_ohwi_gen(src.ptr, dst.ptr, cout, cin, 9i32, stream))?
+}
+pub fn oihw_to_ohwi_gen(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, cout: i32, cin: i32, k_area: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_oihw_to_ohwi_gen(src.ptr, dst.ptr, cout, cin, k_area, stream))?
+}
+pub fn im2col_3x3_s2_asym_strip_f16(x_img_ptr: u64, col_dst: pf_cuda.GpuSlice, h: i32, w: i32, c: i32, oh0: i32, oh_cnt: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_im2col_3x3_s2_asym_strip_f16(x_img_ptr, col_dst.ptr, h, w, c, oh0, oh_cnt, stream))?
+}
+pub fn upsample2x_nhwc_f16(x: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, b: i32, h: i32, w: i32, c: i32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_upsample2x_nhwc_f16(x.ptr, out.ptr, b, h, w, c, stream))?
+}
+pub fn softmax_rows_f16(x: pf_cuda.GpuSlice, rows: i32, cols: i32, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_softmax_rows_f16(x.ptr, rows, cols, scale, stream))?
+}
+pub fn softmax_rows_bf16(x: pf_cuda.GpuSlice, rows: i32, cols: i32, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_softmax_rows_bf16(x.ptr, rows, cols, scale, stream))?
+}
+pub fn rgb_u8_to_nhwc_f16(src_u8: pf_cuda.GpuSlice, dst_f16: pf_cuda.GpuSlice, n: i64, scale: f32, offset: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_rgb_u8_to_nhwc_f16(src_u8.ptr, dst_f16.ptr, n, scale, offset, stream))?
+}
+pub fn vae_nhwc_to_rgb_u8(x: pf_cuda.GpuSlice, out: pf_cuda.GpuSlice, total: i64, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_vae_nhwc_to_rgb_u8(x.ptr, out.ptr, total, stream))?
+}
+pub fn moments_split_norm_bf16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, mean_ptr: u64, std_ptr: u64, n_pix: i32, c: i32, denorm_mode: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_moments_split_norm_bf16(src.ptr, dst.ptr, mean_ptr, std_ptr, n_pix, c, if denorm_mode { 1i32 } else { 0i32 }, stream))?
+}
+pub fn flux2_patchify_bn_bf16(src: pf_cuda.GpuSlice, dst: pf_cuda.GpuSlice, bn_mean: pf_cuda.GpuSlice, bn_var: pf_cuda.GpuSlice, scale_ptr: u64, shift_ptr: u64, b: i32, h: i32, w: i32, decode_mode: bool, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_flux2_patchify_bn_bf16(src.ptr, dst.ptr, bn_mean.ptr, bn_var.ptr, scale_ptr, shift_ptr, b, h, w, if decode_mode { 1i32 } else { 0i32 }, stream))?
+}
+pub fn flow_euler_step_f32(x_f32: pf_cuda.GpuSlice, v_bf16: pf_cuda.GpuSlice, x_bf16_ptr: u64, n: u64, dt: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_flow_euler_step_f32(x_f32.ptr, v_bf16.ptr, x_bf16_ptr, n, dt, stream))?
+}
+pub fn flow_cfg_euler_step_f32(x_f32: pf_cuda.GpuSlice, v_cond: pf_cuda.GpuSlice, v_uncond: pf_cuda.GpuSlice, x_bf16_ptr: u64, n: u64, cfg: f32, dt: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_flow_cfg_euler_step_f32(x_f32.ptr, v_cond.ptr, v_uncond.ptr, x_bf16_ptr, n, cfg, dt, stream))?
+}
+pub fn lora_bypass_bf16_inplace(x: pf_cuda.GpuSlice, base_out: pf_cuda.GpuSlice, down: pf_cuda.GpuSlice, up: pf_cuda.GpuSlice, m: i32, k: i32, r: i32, n: i32, scale: f32, stream: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_lora_bypass_bf16_inplace(x.ptr, base_out.ptr, down.ptr, up.ptr, m, k, r, n, scale, stream))?
+}
+
+// Blackwell-only NVFP4/Sage2 stubs (never called on RDNA 3 since gpu_sm_arch() == 0)
+pub fn dequant_nvfp4_comfy_to_bf16(w: pf_cuda.GpuSlice, s: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, n: i32, k: i32, t: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_dequant_nvfp4_comfy_to_bf16(w.ptr, s.ptr, o.ptr, n, k, t, st))?
+}
+
+// 3D Vision, Geometry, Sparse 3D Conv & Software Normal Rasterizer Wrappers
+pub fn layernorm_bf16(x: pf_cuda.GpuSlice, w_ptr: u64, b_ptr: u64, o: pf_cuda.GpuSlice, rows: i32, d: i32, eps: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_layernorm_bf16(x.ptr, w_ptr, b_ptr, o.ptr, rows, d, eps, st))?
+}
+pub fn layernorm_f16(x: pf_cuda.GpuSlice, w_ptr: u64, b_ptr: u64, o: pf_cuda.GpuSlice, rows: i32, d: i32, eps: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_layernorm_f16(x.ptr, w_ptr, b_ptr, o.ptr, rows, d, eps, st))?
+}
+pub fn layerscale_res_bf16(x: pf_cuda.GpuSlice, lam: pf_cuda.GpuSlice, res: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, rows: i32, d: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_layerscale_res_bf16(x.ptr, lam.ptr, res.ptr, o.ptr, rows, d, st))?
+}
+pub fn gelu_f16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_gelu_f16(x.ptr, o.ptr, n, st))?
+}
+pub fn gelu_exact_bf16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_gelu_exact_bf16(x.ptr, o.ptr, n, st))?
+}
+pub fn relu_f16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_relu_f16(x.ptr, o.ptr, n, st))?
+}
+pub fn sigmoid_mul_f16(x: pf_cuda.GpuSlice, g: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, hw: i32, c: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_sigmoid_mul_f16(x.ptr, g.ptr, o.ptr, hw, c, st))?
+}
+pub fn dino_patch16_im2col_bf16(rgb_u8: pf_cuda.GpuSlice, col: pf_cuda.GpuSlice, h: i32, w: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_dino_patch16_im2col_bf16(rgb_u8.ptr, col.ptr, h, w, st))?
+}
+pub fn dino_rope_bf16(q: pf_cuda.GpuSlice, k: pf_cuda.GpuSlice, cs: pf_cuda.GpuSlice, sn: pf_cuda.GpuSlice, seq: i32, np: i32, h: i32, hd: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_dino_rope_bf16(q.ptr, k.ptr, cs.ptr, sn.ptr, seq, np, h, hd, st))?
+}
+pub fn flash_sdpa_bf16_hd64(q: u64, k: u64, v: u64, o: u64, b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, qs: i32, ks: i32, vs: i32, os: i32, sc: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_flash_sdpa_bf16_hd64(q, k, v, o, b, hq, hkv, sq, sk, qs, ks, vs, os, sc, st))?
+}
+pub fn bilinear_nhwc_bf16(s: pf_cuda.GpuSlice, d: pf_cuda.GpuSlice, hi: i32, wi: i32, ho: i32, wo: i32, c: i32, ac: bool, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bilinear_nhwc_bf16(s.ptr, d.ptr, hi, wi, ho, wo, c, if ac { 1i32 } else { 0i32 }, st))?
+}
+pub fn bilinear_nhwc_f16(s: pf_cuda.GpuSlice, d: pf_cuda.GpuSlice, hi: i32, wi: i32, ho: i32, wo: i32, c: i32, ac: bool, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bilinear_nhwc_f16(s.ptr, d.ptr, hi, wi, ho, wo, c, if ac { 1i32 } else { 0i32 }, st))?
+}
+pub fn avgpool_nhwc_bf16(s: pf_cuda.GpuSlice, d: pf_cuda.GpuSlice, hi: i32, wi: i32, ho: i32, wo: i32, c: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_avgpool_nhwc_bf16(s.ptr, d.ptr, hi, wi, ho, wo, c, st))?
+}
+pub fn reflect_conv3x3_nhwc_bf16(x: pf_cuda.GpuSlice, w: pf_cuda.GpuSlice, b_ptr: u64, y: pf_cuda.GpuSlice, h: i32, wid: i32, ci: i32, co: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_reflect_conv3x3_nhwc_bf16(x.ptr, w.ptr, b_ptr, y.ptr, h, wid, ci, co, st))?
+}
+pub fn naf_rope_nhwc_bf16(x: pf_cuda.GpuSlice, per: pf_cuda.GpuSlice, h: i32, w: i32, nh: i32, dh: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_naf_rope_nhwc_bf16(x.ptr, per.ptr, h, w, nh, dh, st))?
+}
+pub fn naf_na2d_bf16(q: pf_cuda.GpuSlice, k: pf_cuda.GpuSlice, v: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, H: i32, W: i32, h: i32, w: i32, nh: i32, dqk: i32, dv: i32, kh: i32, kw: i32, sc: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_naf_na2d_bf16(q.ptr, k.ptr, v.ptr, o.ptr, H, W, h, w, nh, dqk, dv, kh, kw, sc, st))?
+}
+pub fn swin_window_attn_f16(qkv: pf_cuda.GpuSlice, rt: pf_cuda.GpuSlice, ri: pf_cuda.GpuSlice, sm_ptr: u64, o: pf_cuda.GpuSlice, nw: i32, nmw: i32, n: i32, h: i32, hd: i32, sc: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swin_window_attn_f16(qkv.ptr, rt.ptr, ri.ptr, sm_ptr, o.ptr, nw, nmw, n, h, hd, sc, st))?
+}
+pub fn deform_conv2d_nhwc_f16(x: pf_cuda.GpuSlice, off: pf_cuda.GpuSlice, mk_ptr: u64, w: pf_cuda.GpuSlice, b_ptr: u64, y: pf_cuda.GpuSlice, h: i32, wid: i32, ci: i32, co: i32, kh: i32, kw: i32, pd: i32, sig: bool, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_deform_conv2d_nhwc_f16(x.ptr, off.ptr, mk_ptr, w.ptr, b_ptr, y.ptr, h, wid, ci, co, kh, kw, pd, if sig { 1i32 } else { 0i32 }, st))?
+}
+pub fn mh_qk_rmsnorm_rope_bf16(q: u64, k: u64, qw: u64, kw: u64, cs: u64, sn: u64, sq: i32, sk: i32, h: i32, hd: i32, qs: i32, ks: i32, do_rope: bool, eps: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_mh_qk_rmsnorm_rope_bf16(q, k, qw, kw, cs, sn, sq, sk, h, hd, qs, ks, if do_rope { 1i32 } else { 0i32 }, eps, st))?
+}
+pub fn backproj_sample_bf16(coords: pf_cuda.GpuSlice, fmap: pf_cuda.GpuSlice, w2c: pf_cuda.GpuSlice, fp: f32, ms: f32, ir: f32, fh: i32, fw: i32, c: i32, n: i32, cr_r: i32, out_f32: pf_cuda.GpuSlice, os: i32, oc: i32, wm: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_backproj_sample_bf16(coords.ptr, fmap.ptr, w2c.ptr, fp, ms, ir, fh, fw, c, n, cr_r, out_f32.ptr, os, oc, wm, st))?
+}
+pub fn dense_conv3d_bf16(x: pf_cuda.GpuSlice, w: pf_cuda.GpuSlice, b_ptr: u64, r_ptr: u64, y: pf_cuda.GpuSlice, d: i32, h: i32, wid: i32, ci: i32, co: i32, ks: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_dense_conv3d_bf16(x.ptr, w.ptr, b_ptr, r_ptr, y.ptr, d, h, wid, ci, co, ks, st))?
+}
+pub fn pixel_shuffle_3d_bf16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, d: i32, h: i32, w: i32, co: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_pixel_shuffle_3d_bf16(x.ptr, o.ptr, d, h, w, co, st))?
+}
+pub fn sparse_hash_build(coords: pf_cuda.GpuSlice, n: i32, w: i32, h: i32, d: i32, keys: pf_cuda.GpuSlice, vals: pf_cuda.GpuSlice, cap: u32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_sparse_hash_build(coords.ptr, n, w, h, d, keys.ptr, vals.ptr, cap, st))?
+}
+pub fn sparse_subm_conv3d_bf16(feats: pf_cuda.GpuSlice, coords: pf_cuda.GpuSlice, keys: pf_cuda.GpuSlice, vals: pf_cuda.GpuSlice, cap: u32, w: pf_cuda.GpuSlice, b_ptr: u64, o: pf_cuda.GpuSlice, n: i32, wid: i32, h: i32, d: i32, ci: i32, co: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_sparse_subm_conv3d_bf16(feats.ptr, coords.ptr, keys.ptr, vals.ptr, cap, w.ptr, b_ptr, o.ptr, n, wid, h, d, ci, co, st))?
+}
+pub fn render_mesh_normals(v: pf_cuda.GpuSlice, vn: pf_cuda.GpuSlice, f: pf_cuda.GpuSlice, nf: i32, cam: pf_cuda.GpuSlice, res: i32, zb: pf_cuda.GpuSlice, on: pf_cuda.GpuSlice, om: pf_cuda.GpuSlice, od: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_render_mesh_normals(v.ptr, vn.ptr, f.ptr, nf, cam.ptr, res, zb.ptr, on.ptr, om.ptr, od.ptr, st))?
+}
+pub fn sparse_subdiv_gather_bf16(s: pf_cuda.GpuSlice, idx: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, m: i32, c: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_sparse_subdiv_gather_bf16(s.ptr, idx.ptr, o.ptr, m, c, st))?
+}
+pub fn sparse_skip_add_bf16(h: pf_cuda.GpuSlice, sk: pf_cuda.GpuSlice, m: i32, co: i32, cs: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_sparse_skip_add_bf16(h.ptr, sk.ptr, m, co, cs, st))?
+}
+pub fn rescale_cfg_euler_step_f32(x: pf_cuda.GpuSlice, vc: pf_cuda.GpuSlice, vu: pf_cuda.GpuSlice, ob_ptr: u64, n: u64, sg: f32, dt: f32, cfg: f32, ml: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_rescale_cfg_euler_step_f32(x.ptr, vc.ptr, vu.ptr, ob_ptr, n, sg, dt, cfg, ml, st))?
+}
+pub fn scatter_bg_tokens_bf16(pf: pf_cuda.GpuSlice, ki: pf_cuda.GpuSlice, xf: pf_cuda.GpuSlice, bf: pf_cuda.GpuSlice, df: pf_cuda.GpuSlice, nf: i32, nk: i32, d: i32, sg: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_scatter_bg_tokens_bf16(pf.ptr, ki.ptr, xf.ptr, bf.ptr, df.ptr, nf, nk, d, sg, st))?
+}
+pub fn uv_eval_texels_pn(v: pf_cuda.GpuSlice, vn: pf_cuda.GpuSlice, f: pf_cuda.GpuSlice, fi: pf_cuda.GpuSlice, b: pf_cuda.GpuSlice, cp: pf_cuda.GpuSlice, k: i32, op: pf_cuda.GpuSlice, on: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_uv_eval_texels_pn(v.ptr, vn.ptr, f.ptr, fi.ptr, b.ptr, cp.ptr, k, op.ptr, on.ptr, st))?
+}
+pub fn depth_edges_fade(d: pf_cuda.GpuSlice, h: i32, w: i32, oh: f32, th: f32, ku: pf_cuda.GpuSlice, ff: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_depth_edges_fade(d.ptr, h, w, oh, th, ku.ptr, ff.ptr, st))?
+}
+pub fn finalize_uv_proj(nm: pf_cuda.GpuSlice, dn: pf_cuda.GpuSlice, cp: pf_cuda.GpuSlice, k: i32, r: i32, orgb: pf_cuda.GpuSlice, ov: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_finalize_uv_proj(nm.ptr, dn.ptr, cp.ptr, k, r, orgb.ptr, ov.ptr, st))?
+}
+pub fn project_view_uv_cam16(p: pf_cuda.GpuSlice, n: pf_cuda.GpuSlice, k: u64, cam: pf_cuda.GpuSlice, vw: pf_cuda.GpuSlice, h: i32, w: i32, dep: pf_cuda.GpuSlice, kp: pf_cuda.GpuSlice, fd: pf_cuda.GpuSlice, be: f32, nm: pf_cuda.GpuSlice, dn: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_project_view_uv_cam16(p.ptr, n.ptr, k, cam.ptr, vw.ptr, h, w, dep.ptr, kp.ptr, fd.ptr, be, nm.ptr, dn.ptr, st))?
+}
+pub fn depth_edges_fade_v2(d: pf_cuda.GpuSlice, vw: pf_cuda.GpuSlice, h: i32, w: i32, oh: f32, th: f32, ku: pf_cuda.GpuSlice, ff: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_depth_edges_fade_v2(d.ptr, vw.ptr, h, w, oh, th, ku.ptr, ff.ptr, st))?
+}
+pub fn solid_remesh_mt(vi: [f32], fi: [i32], nv: i32, nf: i32, gr: i32, sr: f32, sp: i32, mut ov: [f32], mut of: [i32], mv: i32, mf: i32, mut onv: i32, mut onf: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_solid_remesh_mt(vi, fi, nv, nf, gr, sr, sp, mut ov, mut of, mv, mf, mut onv, mut onf, st))?
+}
+pub fn finalize_uv_proj_vcol(nm: pf_cuda.GpuSlice, dn: pf_cuda.GpuSlice, cp: pf_cuda.GpuSlice, fi: pf_cuda.GpuSlice, br: pf_cuda.GpuSlice, fc: pf_cuda.GpuSlice, vc: pf_cuda.GpuSlice, vk: pf_cuda.GpuSlice, k: i32, orgb: pf_cuda.GpuSlice, ov: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_finalize_uv_proj_vcol(nm.ptr, dn.ptr, cp.ptr, fi.ptr, br.ptr, fc.ptr, vc.ptr, vk.ptr, k, orgb.ptr, ov.ptr, st))?
+}
+pub fn bf16_sub_out(a: pf_cuda.GpuSlice, b: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bf16_sub_out(a.ptr, b.ptr, o.ptr, n, st))?
+}
+pub fn bf16_add_inplace(d: pf_cuda.GpuSlice, dl: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bf16_add_inplace(d.ptr, dl.ptr, n, st))?
+}
+pub fn bf16_sub_l1_ratio(a: pf_cuda.GpuSlice, b: pf_cuda.GpuSlice, prev: pf_cuda.GpuSlice, out_res: pf_cuda.GpuSlice, stats2: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bf16_sub_l1_ratio(a.ptr, b.ptr, prev.ptr, out_res.ptr, stats2.ptr, n, st))?
+}
+pub fn rgb_u8_to_f32(s: pf_cuda.GpuSlice, d: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_rgb_u8_to_f32(s.ptr, d.ptr, n, st))?
+}
+pub fn rgb_f32_to_u8(s: pf_cuda.GpuSlice, d: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_rgb_f32_to_u8(s.ptr, d.ptr, n, st))?
+}
+pub fn deform_conv2d_nhwc_f16_mode(x: pf_cuda.GpuSlice, off: pf_cuda.GpuSlice, mk_ptr: u64, w: pf_cuda.GpuSlice, b_ptr: u64, y: pf_cuda.GpuSlice, h: i32, wid: i32, ci: i32, co: i32, kh: i32, kw: i32, pd: i32, sig_mode: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_deform_conv2d_nhwc_f16(x.ptr, off.ptr, mk_ptr, w.ptr, b_ptr, y.ptr, h, wid, ci, co, kh, kw, pd, sig_mode, st))?
+}
+pub fn conv2d_nhwc_f16(x: pf_cuda.GpuSlice, w: pf_cuda.GpuSlice, b_ptr: u64, r_ptr: u64, y: pf_cuda.GpuSlice, h: i32, wid: i32, ci: i32, co: i32, kh: i32, kw: i32, sh: i32, sw: i32, ph: i32, pw: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_conv2d_nhwc_f16(x.ptr, w.ptr, b_ptr, r_ptr, y.ptr, h, wid, ci, co, kh, kw, sh, sw, ph, pw, st))?
+}
+pub fn fold_bn_conv_f16(wo: pf_cuda.GpuSlice, bc_ptr: u64, bw_ptr: u64, bb_ptr: u64, bm_ptr: u64, bv_ptr: u64, oo: pf_cuda.GpuSlice, ob_ptr: u64, co: i32, ci: i32, ka: i32, ep: f32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_fold_bn_conv_f16(wo.ptr, bc_ptr, bw_ptr, bb_ptr, bm_ptr, bv_ptr, oo.ptr, ob_ptr, co, ci, ka, ep, st))?
+}
+pub fn birefnet_img_norm_f16(r: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, h: i32, w: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_birefnet_img_norm_f16(r.ptr, o.ptr, h, w, st))?
+}
+pub fn swin_win_part_f16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, h: i32, w: i32, c: i32, wn: i32, sh: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swin_win_part_f16(x.ptr, o.ptr, h, w, c, wn, sh, st))?
+}
+pub fn swin_win_rev_f16(wx: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, h: i32, w: i32, c: i32, wn: i32, sh: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swin_win_rev_f16(wx.ptr, o.ptr, h, w, c, wn, sh, st))?
+}
+pub fn swin_patch_merge_f16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, h: i32, w: i32, c: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_swin_patch_merge_f16(x.ptr, o.ptr, h, w, c, st))?
+}
+pub fn concat_ch_f16(a: pf_cuda.GpuSlice, b: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, hw: i32, ca: i32, cb: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_concat_ch_f16(a.ptr, b.ptr, o.ptr, hw, ca, cb, st))?
+}
+pub fn avgpool1x1_nhwc_f16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, hw: i32, c: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_avgpool1x1_nhwc_f16(x.ptr, o.ptr, hw, c, st))?
+}
+pub fn bcast_spatial_f16(x: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, hw: i32, c: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_bcast_spatial_f16(x.ptr, o.ptr, hw, c, st))?
+}
+pub fn birefnet_patches_f16(i: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, h: i32, w: i32, th: i32, tw: i32, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_birefnet_patches_f16(i.ptr, o.ptr, h, w, th, tw, st))?
+}
+pub fn sigmoid_to_u8_f16(l: pf_cuda.GpuSlice, o: pf_cuda.GpuSlice, n: u64, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_sigmoid_to_u8_f16(l.ptr, o.ptr, n, st))?
+}
+pub fn orient_visible_faces(v: pf_cuda.GpuSlice, f: pf_cuda.GpuSlice, nf: i32, ca: pf_cuda.GpuSlice, nc: i32, r: i32, zb: pf_cuda.GpuSlice, vt: pf_cuda.GpuSlice, st: u64) needs { pf_cuda.CudaApi } fails { KernelError } {
+    chk(pf_cuda.CudaApi.rocmk_orient_visible_faces(v.ptr, f.ptr, nf, ca.ptr, nc, r, zb.ptr, vt.ptr, st))?
+}
+pub fn requant_i8_wht16_nvfp4(_w: pf_cuda.GpuSlice, _s: pf_cuda.GpuSlice, _of: pf_cuda.GpuSlice, _os: pf_cuda.GpuSlice, _n: i32, _k: i32, _p: f32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn bf16_to_nvfp4_fast(_x: pf_cuda.GpuSlice, _of: pf_cuda.GpuSlice, _os: pf_cuda.GpuSlice, _sq: i32, _mp: i32, _k: i32, _p: f32, _w: bool, _h: bool, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn swiglu_to_nvfp4_fast(_a: u64, _w1: pf_cuda.GpuSlice, _w3: u64, _of: pf_cuda.GpuSlice, _os: pf_cuda.GpuSlice, _sq: i32, _mp: i32, _da: i32, _dm: i32, _ms: i32, _p: f32, _w: bool, _h: bool, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn adaln_wht16_to_nvfp4(_x: pf_cuda.GpuSlice, _sc: pf_cuda.GpuSlice, _sh: pf_cuda.GpuSlice, _of: pf_cuda.GpuSlice, _os: pf_cuda.GpuSlice, _sq: i32, _mp: i32, _d: i32, _e: f32, _p: f32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn lse_merge_nag_wht16_nvfp4(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, _g: u64, _h: u64, _i: u64, _sq: i32, _mp: i32, _dm: i32, _ns: f32, _nt: f32, _na: f32, _p: f32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn pack_v_fp8_sage2(_v: u64, _vs: pf_cuda.GpuSlice, _vf: pf_cuda.GpuSlice, _b: i32, _hk: i32, _sk: i32, _hd: i32, _vsr: i32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn sage2_fp8_hd128_lse(_q: u64, _k: u64, _vf: u64, _vs: u64, _o: u64, _l: u64, _b: i32, _hq: i32, _hk: i32, _sq: i32, _sk: i32, _qs: i32, _ks: i32, _os: i32, _c: bool, _bc: bool, _vk: i32, _sc: f32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn im2col_3x3_nhwc_f16(_x: pf_cuda.GpuSlice, _c: pf_cuda.GpuSlice, _b: i32, _h: i32, _w: i32, _ch: i32, _s: i32, _p: i32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn quant_f16_to_i8_rowwise(_x: pf_cuda.GpuSlice, _q: pf_cuda.GpuSlice, _s: pf_cuda.GpuSlice, _r: i32, _c: i32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn quant_f16_to_fp8_e4m3(_x: pf_cuda.GpuSlice, _o: pf_cuda.GpuSlice, _t: i64, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn quant_f16_to_fp8_scaled(_x: pf_cuda.GpuSlice, _o: pf_cuda.GpuSlice, _s: pf_cuda.GpuSlice, _t: i64, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn quant_f16_to_nvfp4(_x: pf_cuda.GpuSlice, _o: pf_cuda.GpuSlice, _s: pf_cuda.GpuSlice, _r: i32, _c: i32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }
+pub fn dequant_i32_to_f16(_a: pf_cuda.GpuSlice, _r: pf_cuda.GpuSlice, _c: pf_cuda.GpuSlice, _b: u64, _re: u64, _o: pf_cuda.GpuSlice, _rw: i32, _cl: i32, _st: u64) needs { pf_cuda.CudaApi } fails { KernelError } { fail .LaunchFailed(-99i32) }

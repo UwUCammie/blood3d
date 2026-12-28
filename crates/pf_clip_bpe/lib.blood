@@ -1,0 +1,757 @@
+/// Pure-Blood OpenAI CLIP / OpenCLIP-G Byte-Level BPE Tokenizer with full ComfyUI
+/// prompt attention weighting `(text:weight)`, nested parentheses, escape handling,
+/// and multi-chunk (`N * 77` tokens) alignment. Zero C/Python dependencies.
+namespace pf_clip_bpe
+
+pub const CLIP_SOT_TOKEN: i32 = 49406i32
+pub const CLIP_EOT_TOKEN: i32 = 49407i32
+pub const CLIP_G_PAD_TOKEN: i32 = 0i32
+pub const CLIP_CHUNK_LEN: u64 = 77u64
+pub const CLIP_CHUNK_CONTENT_LEN: u64 = 75u64
+pub const DEFAULT_PARENS_WEIGHT: f32 = 1.1f32
+
+@derive(Eq, Show)
+pub enum TokenizerError {
+    Io(str),
+    MalformedVocab(str),
+    MalformedMerges(str),
+}
+
+@derive(Eq, Show)
+pub struct WeightedSpan {
+    pub text: str,
+    pub weight: f32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WeightedToken {
+    pub id: i32,
+    pub weight: f32,
+}
+
+@derive(Eq, Show)
+pub struct DualClipEncoded {
+    pub num_chunks: u64,
+    pub ctx_len: i32,
+    pub ids_l: Vec<i32>,       // [2 * num_chunks * 77] (first num_chunks = uncond, next = cond)
+    pub ids_g: Vec<i32>,       // [2 * num_chunks * 77]
+    pub weights_l: Vec<f32>,   // [2 * num_chunks * 77]
+    pub weights_g: Vec<f32>,   // [2 * num_chunks * 77]
+    pub eos_uncond: i32,       // OpenCLIP-G EOS index in chunk 0 of uncond
+    pub eos_cond: i32,         // OpenCLIP-G EOS index in chunk 0 of cond
+    pub has_weights: bool,
+}
+
+pub struct ClipBpeTokenizer {
+    pub encoder: Map<str, i32>,
+    pub bpe_ranks: Map<str, u32>,
+    pub byte_encoder: Vec<str>,   // len == 256
+    pub word_cache: Map<str, Vec<i32>>,
+}
+
+/// Encodes a Unicode scalar value `cp` into UTF-8 bytes in `out`.
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn codepoint_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    push_utf8_codepoint(mut b, cp)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Exact OpenAI GPT-2 / CLIP `bytes_to_unicode()` lookup table (256 entries).
+pub fn build_byte_encoder() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(256u64)
+    let extra: u32 = 0u32
+    for b in 0u32..256u32 {
+        let keep: bool = (b >= 33u32 && b <= 126u32)
+            || (b >= 161u32 && b <= 172u32)
+            || (b >= 174u32 && b <= 255u32)
+        if keep {
+            out.push(codepoint_to_str(b))
+        } else {
+            out.push(codepoint_to_str(256u32 + extra))
+            extra += 1u32
+        }
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    -1i32
+}
+
+priv fn parse_hex4(raw: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let d0: i32 = hex_val(raw[pos])
+    let d1: i32 = hex_val(raw[pos + 1u64])
+    let d2: i32 = hex_val(raw[pos + 2u64])
+    let d3: i32 = hex_val(raw[pos + 3u64])
+    if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32 { return .None }
+    .Some((d0.to_u32() << 12u32) | (d1.to_u32() << 8u32) | (d2.to_u32() << 4u32) | d3.to_u32())
+}
+
+priv fn skip_ws(raw: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    let n: u64 = raw.len()
+    while pos < n {
+        let c: u8 = raw[pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Fast single-pass JSON string literal parser starting at the opening `"` byte.
+priv fn parse_json_string(raw: [u8], start: u64) -> (str, u64) fails { TokenizerError } {
+    let n: u64 = raw.len()
+    if start >= n || raw[start] != 34u8 {
+        fail .MalformedVocab("expected JSON string opening quote")
+    }
+    let pos: u64 = start + 1u64
+    // Fast path: check if there are no backslashes before closing quote.
+    let scan: u64 = pos
+    let has_esc: bool = false
+    while scan < n {
+        let c: u8 = raw[scan]
+        if c == 34u8 { break }
+        if c == 92u8 {
+            has_esc = true
+            break
+        }
+        scan += 1u64
+    }
+    if !has_esc && scan < n {
+        let s: str = try { std.text.from_utf8_slice(raw[pos..scan])? } catch { std.Malformed { .. } => fail .MalformedVocab("invalid UTF-8 in vocab key") }
+        return (move s, scan + 1u64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while pos < n {
+        let c: u8 = raw[pos]
+        if c == 34u8 {
+            let s: str = try { out.to_str()? } catch { std.Malformed { .. } => fail .MalformedVocab("invalid UTF-8 in escaped vocab key") }
+            return (move s, pos + 1u64)
+        }
+        if c == 92u8 {
+            pos += 1u64
+            if pos >= n { fail .MalformedVocab("truncated escape") }
+            let esc: u8 = raw[pos]
+            pos += 1u64
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let .Some(u1) = parse_hex4(raw, pos) else { fail .MalformedVocab("invalid \\uXXXX escape") }
+                pos += 4u64
+                if u1 >= 0xd800u32 && u1 <= 0xdbffu32 && pos + 6u64 <= n && raw[pos] == 92u8 && raw[pos + 1u64] == 117u8 {
+                    let .Some(u2) = parse_hex4(raw, pos + 2u64) else { fail .MalformedVocab("invalid low surrogate") }
+                    if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                        pos += 6u64
+                        let cp: u32 = 0x10000u32 + (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32))
+                        push_utf8_codepoint(mut out, cp)
+                    } else {
+                        push_utf8_codepoint(mut out, u1)
+                    }
+                } else {
+                    push_utf8_codepoint(mut out, u1)
+                }
+            } else {
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(c)
+            pos += 1u64
+        }
+    }
+    fail .MalformedVocab("unterminated JSON string")
+}
+
+/// Fast single-pass parser for CLIP `vocab.json` (49,408 entries in ~15 ms).
+pub fn parse_vocab_json(raw_bytes: [u8]) -> Map<str, i32> fails { TokenizerError } {
+    let m: Map<str, i32> = Map.new<str, i32>()
+    let n: u64 = raw_bytes.len()
+    let pos: u64 = skip_ws(raw_bytes, 0u64)
+    if pos >= n || raw_bytes[pos] != 123u8 {
+        fail .MalformedVocab("vocab.json must start with '{'")
+    }
+    pos += 1u64
+    loop {
+        pos = skip_ws(raw_bytes, pos)
+        if pos >= n { fail .MalformedVocab("unexpected EOF in vocab.json") }
+        if raw_bytes[pos] == 125u8 { break }
+        let (key, next_pos) = parse_json_string(raw_bytes, pos)?
+        pos = skip_ws(raw_bytes, next_pos)
+        if pos >= n || raw_bytes[pos] != 58u8 {
+            fail .MalformedVocab("expected ':' after vocab key")
+        }
+        pos = skip_ws(raw_bytes, pos + 1u64)
+        let neg: bool = false
+        if pos < n && raw_bytes[pos] == 45u8 {
+            neg = true
+            pos += 1u64
+        }
+        let val: i64 = 0i64
+        let digits: u64 = 0u64
+        while pos < n && raw_bytes[pos] >= 48u8 && raw_bytes[pos] <= 57u8 {
+            val = val * 10i64 + (raw_bytes[pos] - 48u8).to_i64()
+            digits += 1u64
+            pos += 1u64
+        }
+        if digits == 0u64 { fail .MalformedVocab("expected integer token id") }
+        let id: i32 = if neg { (-val).to_i32() } else { val.to_i32() }
+        m.insert(move key, id)
+        pos = skip_ws(raw_bytes, pos)
+        if pos < n && raw_bytes[pos] == 44u8 {
+            pos += 1u64
+        } else if pos < n && raw_bytes[pos] == 125u8 {
+            break
+        } else {
+            fail .MalformedVocab("expected ',' or '}' in vocab.json")
+        }
+    }
+    m
+}
+
+/// Fast single-pass parser for CLIP `merges.txt` (48,894 merge pairs).
+pub fn parse_merges_txt(text: str) -> Map<str, u32> fails { TokenizerError } {
+    let ranks: Map<str, u32> = Map.new<str, u32>()
+    let lines: Vec<str> = text.lines()
+    let rank: u32 = 0u32
+    let started: bool = false
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() { continue }
+        if !started && line.starts_with("#version:") {
+            started = true
+            continue
+        }
+        started = true
+        let sp_res: Result<u64, NotFound> = try { .Ok(line.find(" ")?) } catch { NotFound { .. } => .Err(NotFound {}) }
+        match sp_res {
+            .Ok(_) => {
+                ranks.insert(move line, rank)
+                rank += 1u32
+            },
+            .Err(_) => fail .MalformedMerges("merge line missing space separator"),
+        }
+    }
+    ranks
+}
+
+pub fn load_from_files(vocab_path: str, merges_path: str) -> ClipBpeTokenizer needs { std.sys.Fs } fails { TokenizerError } {
+    let vocab_bytes: Vec<u8> = try {
+        std.sys.Fs.read(vocab_path)?
+    } catch {
+        std.sys.IoError { path, .. } => fail .Io("failed to read vocab.json: ${path}"),
+    }
+    let merges_text: str = try {
+        std.sys.Fs.read_text(merges_path)?
+    } catch {
+        std.sys.IoError { path, .. } => fail .Io("failed to read merges.txt: ${path}"),
+        std.Malformed { .. } => fail .MalformedMerges("merges.txt is not valid UTF-8"),
+    }
+    let encoder: Map<str, i32> = parse_vocab_json(vocab_bytes.view_of())?
+    let bpe_ranks: Map<str, u32> = parse_merges_txt(merges_text)?
+    let byte_encoder: Vec<str> = build_byte_encoder()
+    let word_cache: Map<str, Vec<i32>> = Map.new<str, Vec<i32>>()
+    ClipBpeTokenizer { encoder, bpe_ranks, byte_encoder, word_cache }
+}
+
+pub fn load_from_dir(dir: str) -> ClipBpeTokenizer needs { std.sys.Fs } fails { TokenizerError } {
+    load_from_files(std.path.join(dir, "vocab.json"), std.path.join(dir, "merges.txt"))?
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32
+        || cp == 0x00a0u32 || cp == 0x200bu32 || cp == 0x3000u32
+}
+
+priv fn is_unicode_letter(cp: u32) -> bool {
+    if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) { return true }
+    if cp >= 0x00c0u32 && cp <= 0x024fu32 && cp != 0x00d7u32 && cp != 0x00f7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052fu32 { return true } // Greek + Cyrillic
+    if cp >= 0x3040u32 && cp <= 0x30ffu32 { return true } // Hiragana + Katakana
+    if cp >= 0x4e00u32 && cp <= 0x9fffu32 { return true } // CJK Unified Ideographs
+    if cp >= 0xac00u32 && cp <= 0xd7afu32 { return true } // Hangul
+    false
+}
+
+priv fn is_unicode_digit(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+priv fn to_lower_cp(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+    if cp >= 0x00c0u32 && cp <= 0x00deu32 && cp != 0x00d7u32 { return cp + 32u32 }
+    cp
+}
+
+/// Lowercases and collapses runs of whitespace to single ASCII spaces (CLIP `whitespace_clean`).
+pub fn clip_clean_and_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let prev_ws: bool = true
+    for cp in text.chars() {
+        if is_unicode_ws(cp) {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            push_utf8_codepoint(mut out, to_lower_cp(cp))
+            prev_ws = false
+        }
+    }
+    let s: str = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}
+
+/// Exact CLIP regex pre-tokenizer:
+/// `<|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`
+pub fn clip_pretokenize(cleaned: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cps: Vec<u32> = Vec.new<u32>()
+    for cp in cleaned.chars() {
+        let v: u32 = cp
+        cps.push(v)
+    }
+    let n: u64 = cps.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u32 = cps[i]
+        if is_unicode_ws(c) {
+            i += 1u64
+            continue
+        }
+        // Contractions: 's 't 're 've 'm 'll 'd
+        if c == 39u32 && i + 1u64 < n {
+            let c1: u32 = cps[i + 1u64]
+            if c1 == 115u32 || c1 == 116u32 || c1 == 109u32 || c1 == 100u32 {
+                let b = std.bytes.Bytes.with_capacity(2u64)
+                b.push_byte(39u8)
+                b.push_byte(c1.to_u8())
+                words.push(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < n {
+                let c2: u32 = cps[i + 2u64]
+                let is_2c: bool = (c1 == 114u32 && c2 == 101u32)
+                    || (c1 == 118u32 && c2 == 101u32)
+                    || (c1 == 108u32 && c2 == 108u32)
+                if is_2c {
+                    let b = std.bytes.Bytes.with_capacity(3u64)
+                    b.push_byte(39u8)
+                    b.push_byte(c1.to_u8())
+                    b.push_byte(c2.to_u8())
+                    words.push(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        // Single digit [\p{N}]
+        if is_unicode_digit(c) {
+            words.push(codepoint_to_str(c))
+            i += 1u64
+            continue
+        }
+        // Letter run [\p{L}]+
+        if is_unicode_letter(c) {
+            let b = std.bytes.Bytes.with_capacity(16u64)
+            while i < n && is_unicode_letter(cps[i]) {
+                push_utf8_codepoint(mut b, cps[i])
+                i += 1u64
+            }
+            words.push(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+            continue
+        }
+        // Punctuation / symbol run [^\s\p{L}\p{N}]+
+        let b = std.bytes.Bytes.with_capacity(8u64)
+        while i < n && !is_unicode_ws(cps[i]) && !is_unicode_letter(cps[i]) && !is_unicode_digit(cps[i]) {
+            // Stop before a contraction `'s`/`'t`/etc. only if we already consumed chars?
+            // Wait: in Python regex `'s|...|[^\s\p{L}\p{N}]+`, regex alternation only runs at match start,
+            // so once inside [^\s\p{L}\p{N}]+ it greedily consumes all consecutive non-ws non-letter non-digit!
+            push_utf8_codepoint(mut b, cps[i])
+            i += 1u64
+        }
+        words.push(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+    }
+    words
+}
+
+/// Runs byte-level CLIP BPE on a single pre-tokenized word, returning its token IDs (memoized).
+pub fn bpe_encode_word(mut tok: ClipBpeTokenizer, word: str) -> Vec<i32> {
+    if word.is_empty() { return [] }
+    if tok.word_cache.lookup(word) is .Some(cached) {
+        return move cached
+    }
+    if word == "<|startoftext|>" { return [CLIP_SOT_TOKEN] }
+    if word == "<|endoftext|>" { return [CLIP_EOT_TOKEN] }
+
+    let wbytes: Vec<u8> = std.bytes.of_str(word)
+    let blen: u64 = wbytes.len()
+    if blen == 0u64 { return [] }
+
+    let syms: Vec<str> = Vec.with_capacity<str>(blen)
+    for i in 0u64..blen {
+        let s: str = tok.byte_encoder[wbytes[i].to_u64()].clone()
+        if i + 1u64 == blen {
+            syms.push("${s}</w>")
+        } else {
+            syms.push(move s)
+        }
+    }
+
+    // Standard BPE merge loop
+    while syms.len() > 1u64 {
+        let best_rank: u32 = 0xffff_ffffu32
+        let best_a: str = ""
+        let best_b: str = ""
+        let slen: u64 = syms.len()
+        for i in 0u64..(slen - 1u64) {
+            let pair_key: str = "${syms[i]} ${syms[i + 1u64]}"
+            if tok.bpe_ranks.lookup(pair_key) is .Some(r) {
+                if r < best_rank {
+                    best_rank = r
+                    best_a = syms[i].clone()
+                    best_b = syms[i + 1u64].clone()
+                }
+            }
+        }
+        if best_rank == 0xffff_ffffu32 {
+            break
+        }
+        let merged: str = "${best_a}${best_b}"
+        let next_syms: Vec<str> = Vec.with_capacity<str>(slen)
+        let j: u64 = 0u64
+        while j < slen {
+            if j + 1u64 < slen && syms[j] == best_a && syms[j + 1u64] == best_b {
+                next_syms.push(merged.clone())
+                j += 2u64
+            } else {
+                next_syms.push(syms[j].clone())
+                j += 1u64
+            }
+        }
+        syms = move next_syms
+    }
+
+    let ids: Vec<i32> = Vec.with_capacity<i32>(syms.len())
+    for i in 0u64..syms.len() {
+        if tok.encoder.lookup(syms[i]) is .Some(id) {
+            ids.push(id)
+        }
+    }
+    tok.word_cache.insert(word.clone(), ids.clone())
+    ids
+}
+
+priv fn parse_weight_float(s: str) -> Option<f32> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let v: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    .Some(v.to_f32())
+}
+
+/// Exact ComfyUI `token_weights(string, current_weight)` parser!
+/// Handles `\(`, `\)`, `\\`, `(word)` (=1.1x), `((word))` (=1.21x), `(word:1.35)`, nested groups.
+pub fn parse_prompt_weights(prompt: str) -> Vec<WeightedSpan> {
+    // Pass 1: escape `\\`, `\(`, `\)` into private sentinel bytes (0x01, 0x02, 0x03)
+    // and split on unescaped `(`, `)` exactly like ComfyUI's `parse_parentheses`.
+    let raw: Vec<u8> = std.bytes.of_str(prompt)
+    let n: u64 = raw.len()
+    let segments: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    let depth: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = raw[i + 1u64]
+            if nxt == 92u8 || nxt == 40u8 || nxt == 41u8 {
+                // Keep sentinel so recursive parser treats it as literal char
+                if nxt == 92u8 { cur.push_byte(1u8) }
+                else if nxt == 40u8 { cur.push_byte(2u8) }
+                else { cur.push_byte(3u8) }
+                i += 2u64
+                continue
+            }
+        }
+        if b == 40u8 {
+            if depth == 0i32 && cur.len() > 0u64 {
+                segments.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+                cur.clear()
+            }
+            cur.push_byte(40u8)
+            depth += 1i32
+            i += 1u64
+        } else if b == 41u8 {
+            cur.push_byte(41u8)
+            if depth > 0i32 {
+                depth -= 1i32
+                if depth == 0i32 {
+                    segments.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+                    cur.clear()
+                }
+            }
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+    }
+    if cur.len() > 0u64 {
+        segments.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+    }
+
+    let out: Vec<WeightedSpan> = []
+    for k in 0u64..segments.len() {
+        expand_weighted_segment(segments[k], 1.0f32, mut out)
+    }
+    out
+}
+
+priv fn unescape_sentinels(s: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b == 1u8 { out.push_byte(92u8) }
+        else if b == 2u8 { out.push_byte(40u8) }
+        else if b == 3u8 { out.push_byte(41u8) }
+        else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn find_top_level_last_colon(s: str) -> Option<u64> {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let depth: i32 = 0i32
+    let found: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b == 40u8 { depth += 1i32 }
+        else if b == 41u8 && depth > 0i32 { depth -= 1i32 }
+        else if b == 58u8 && depth == 0i32 { found = .Some(i) }
+    }
+    found
+}
+
+priv fn expand_weighted_segment(seg: str, cur_weight: f32, mut out: Vec<WeightedSpan>) {
+    if seg.len() >= 2u64 && seg.byte(0u64) == 40u8 && seg.byte(seg.len() - 1u64) == 41u8 {
+        let inner: str = seg[1u64..(seg.len() - 1u64)].clone()
+        let mult: f32 = DEFAULT_PARENS_WEIGHT
+        let body: str = inner.clone()
+        if find_top_level_last_colon(inner) is .Some(cpos) {
+            let suffix: str = inner[(cpos + 1u64)..inner.len()].clone()
+            if parse_weight_float(suffix) is .Some(w) {
+                mult = w
+                body = inner[0u64..cpos].clone()
+            }
+        }
+        let next_w: f32 = cur_weight * mult
+        // Recursively split inner top-level parenthesized groups
+        let raw: Vec<u8> = std.bytes.of_str(body)
+        let n: u64 = raw.len()
+        let cur = std.bytes.Bytes.with_capacity(32u64)
+        let depth: i32 = 0i32
+        let had_nested: bool = false
+        for i in 0u64..n {
+            let b: u8 = raw[i]
+            if b == 40u8 {
+                had_nested = true
+                if depth == 0i32 && cur.len() > 0u64 {
+                    let piece: str = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                    out.push(WeightedSpan { text: unescape_sentinels(piece), weight: next_w })
+                    cur.clear()
+                }
+                cur.push_byte(40u8)
+                depth += 1i32
+            } else if b == 41u8 {
+                cur.push_byte(41u8)
+                if depth > 0i32 {
+                    depth -= 1i32
+                    if depth == 0i32 {
+                        let sub: str = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                        expand_weighted_segment(sub, next_w, mut out)
+                        cur.clear()
+                    }
+                }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        if cur.len() > 0u64 {
+            let tail: str = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+            out.push(WeightedSpan { text: unescape_sentinels(tail), weight: next_w })
+        } else if !had_nested {
+            // Empty parens `()` -> emit nothing
+        }
+    } else {
+        out.push(WeightedSpan { text: unescape_sentinels(seg), weight: cur_weight })
+    }
+}
+
+/// Tokenizes a prompt into flat weighted CLIP content tokens (without SOT/EOT/padding).
+pub fn tokenize_weighted_flat(mut tok: ClipBpeTokenizer, prompt: str) -> Vec<WeightedToken> {
+    let spans: Vec<WeightedSpan> = parse_prompt_weights(prompt)
+    let out: Vec<WeightedToken> = []
+    for i in 0u64..spans.len() {
+        let cleaned: str = clip_clean_and_lower(spans[i].text)
+        if cleaned.is_empty() { continue }
+        let words: Vec<str> = clip_pretokenize(cleaned)
+        let w: f32 = spans[i].weight
+        for j in 0u64..words.len() {
+            let ids: Vec<i32> = bpe_encode_word(mut tok, words[j])
+            for k in 0u64..ids.len() {
+                out.push(WeightedToken { id: ids[k], weight: w })
+            }
+        }
+    }
+    out
+}
+
+/// Packs flat weighted tokens into `target_chunks` chunks of 77 tokens (SOT + <=75 content + EOT + pad).
+/// Returns `(ids, weights, first_chunk_eos_index, any_non_unit_weight)`.
+pub fn pack_chunks(
+    flat: [WeightedToken],
+    target_chunks: u64,
+    pad_token: i32,
+) -> (Vec<i32>, Vec<f32>, i32, bool) {
+    let min_chunks: u64 = if flat.is_empty() {
+        1u64
+    } else {
+        (flat.len() + CLIP_CHUNK_CONTENT_LEN - 1u64) / CLIP_CHUNK_CONTENT_LEN
+    }
+    let chunks: u64 = if target_chunks > min_chunks { target_chunks } else { min_chunks }
+    let total: u64 = chunks * CLIP_CHUNK_LEN
+    let ids: Vec<i32> = Vec.with_capacity<i32>(total)
+    let weights: Vec<f32> = Vec.with_capacity<f32>(total)
+    let first_eos: i32 = 1i32
+    let has_w: bool = false
+
+    for c in 0u64..chunks {
+        ids.push(CLIP_SOT_TOKEN)
+        weights.push(1.0f32)
+        let base: u64 = c * CLIP_CHUNK_CONTENT_LEN
+        let count: u64 = 0u64
+        while count < CLIP_CHUNK_CONTENT_LEN && base + count < flat.len() {
+            let t: WeightedToken = flat[base + count]
+            ids.push(t.id)
+            weights.push(t.weight)
+            if t.weight != 1.0f32 { has_w = true }
+            count += 1u64
+        }
+        let eos_pos: i32 = (1u64 + count).to_i32()
+        if c == 0u64 {
+            first_eos = eos_pos
+        }
+        ids.push(CLIP_EOT_TOKEN)
+        weights.push(1.0f32)
+        let rem: u64 = CLIP_CHUNK_LEN - (2u64 + count)
+        for _ in 0u64..rem {
+            ids.push(pad_token)
+            weights.push(1.0f32)
+        }
+    }
+    (move ids, move weights, first_eos, has_w)
+}
+
+/// Tokenizes a `(negative_prompt, positive_prompt)` pair into aligned multi-chunk CLIP-L and
+/// OpenCLIP-G token + weight buffers matching ComfyUI SDXL `CLIPTextEncode` 100%!
+pub fn encode_dual_clip_pair(
+    mut tok: ClipBpeTokenizer,
+    neg_prompt: str,
+    pos_prompt: str,
+) -> DualClipEncoded {
+    let flat_neg: Vec<WeightedToken> = tokenize_weighted_flat(mut tok, neg_prompt)
+    let flat_pos: Vec<WeightedToken> = tokenize_weighted_flat(mut tok, pos_prompt)
+    let c_neg: u64 = if flat_neg.is_empty() { 1u64 } else { (flat_neg.len() + CLIP_CHUNK_CONTENT_LEN - 1u64) / CLIP_CHUNK_CONTENT_LEN }
+    let c_pos: u64 = if flat_pos.is_empty() { 1u64 } else { (flat_pos.len() + CLIP_CHUNK_CONTENT_LEN - 1u64) / CLIP_CHUNK_CONTENT_LEN }
+    let num_chunks: u64 = if c_pos > c_neg { c_pos } else { c_neg }
+
+    let (nl_ids, nl_w, _, nw_l) = pack_chunks(flat_neg.view_of(), num_chunks, CLIP_EOT_TOKEN)
+    let (pl_ids, pl_w, _, pw_l) = pack_chunks(flat_pos.view_of(), num_chunks, CLIP_EOT_TOKEN)
+    let (ng_ids, ng_w, eos_u, nw_g) = pack_chunks(flat_neg.view_of(), num_chunks, CLIP_G_PAD_TOKEN)
+    let (pg_ids, pg_w, eos_c, pw_g) = pack_chunks(flat_pos.view_of(), num_chunks, CLIP_G_PAD_TOKEN)
+
+    let total: u64 = 2u64 * num_chunks * CLIP_CHUNK_LEN
+    let ids_l: Vec<i32> = Vec.with_capacity<i32>(total)
+    let ids_g: Vec<i32> = Vec.with_capacity<i32>(total)
+    let weights_l: Vec<f32> = Vec.with_capacity<f32>(total)
+    let weights_g: Vec<f32> = Vec.with_capacity<f32>(total)
+
+    for i in 0u64..nl_ids.len() {
+        ids_l.push(nl_ids[i])
+        weights_l.push(nl_w[i])
+        ids_g.push(ng_ids[i])
+        weights_g.push(ng_w[i])
+    }
+    for i in 0u64..pl_ids.len() {
+        ids_l.push(pl_ids[i])
+        weights_l.push(pl_w[i])
+        ids_g.push(pg_ids[i])
+        weights_g.push(pg_w[i])
+    }
+
+    DualClipEncoded {
+        num_chunks,
+        ctx_len: (num_chunks * CLIP_CHUNK_LEN).to_i32(),
+        ids_l,
+        ids_g,
+        weights_l,
+        weights_g,
+        eos_uncond: eos_u,
+        eos_cond: eos_c,
+        has_weights: nw_l || pw_l || nw_g || pw_g,
+    }
+}
+
+/// Packs `[i32]` token IDs into little-endian raw bytes for direct GPU upload.
+pub fn pack_i32_le(vals: [i32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(vals[i].to_u32())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Packs `[f32]` token weights into little-endian raw bytes for direct GPU upload.
+pub fn pack_f32_le(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

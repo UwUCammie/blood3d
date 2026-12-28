@@ -1,0 +1,555 @@
+namespace blood_pixal3d
+
+// 100% Pure-Blood + AMD RDNA 3 (gfx1100 Wave32 HIP) End-to-End Pixal3D Multi-View 1024^3 Pipeline!
+// Sequential-Arena Lifecycle (Peak VRAM < 5.5 GB on RX 7900 XT, CPU RAM < 250 MB, ZERO Python/PyTorch!):
+//   1. Foreground Matting + 1.1-padded Square Crops -> DINOv3-L/16 (512 & 1024) -> FREE DINOv3!
+//   2. Stage 1 Structure (`model.structure_model.` 1.35 GB, shift=5.0, CFG=7.5, RescaleCFG=0.7) -> `struct_dec` -> 32^3 coords!
+//   3. Stage 2 Shape-512 (`model.img2shape_512.` 1.35 GB, shift=3.0, CFG=7.5, RescaleCFG=0.5) -> `shape_dec.upsample` -> 64^3 coords!
+//   4. Stage 3 Shape-1024 (`model.img2shape.` 1.35 GB, shift=3.0, CFG=7.5, RescaleCFG=0.5) -> `shape_dec` -> watertight Y-up `RawMesh3D`!
+
+pub struct Pixal3DPaths {
+    pub dinov3_naf_ckpt: str,
+    pub pixal3d_mv_ckpt: str,
+    pub shape_vae_ckpt: str,
+}
+
+pub fn default_pixal3d_paths() -> Pixal3DPaths needs { std.sys.Env } {
+    let md: str = if std.sys.Env.var("BLOOD3D_MODELS_DIR") is .Some(d) {
+        if !d.is_empty() { d } else { "" }
+    } else { "" }
+    let base: str = if !md.is_empty() {
+        md
+    } else if std.sys.Env.var("COMFYUI_DIR") is .Some(c) {
+        if !c.is_empty() { "${c}/models" } else { "./models" }
+    } else {
+        let home = std.sys.Env.var("HOME") ?? "."
+        "${home}/Documents/coding/ComfyUI/models"
+    }
+    Pixal3DPaths {
+        dinov3_naf_ckpt: "${base}/clip_vision/dino_v3_L_naf_fp32.safetensors",
+        pixal3d_mv_ckpt: "${base}/diffusion_models/pixal3d_multiview_int8_convrot.safetensors",
+        shape_vae_ckpt: "${base}/vae/trellis_2_shape_vae_bf16.safetensors",
+    }
+}
+
+pub struct Pixal3DConfig {
+    pub view_paths: Vec<str>,    // 1..4 PNGs
+    pub view_names: Vec<str>,    // "front", "left", "back", "right"
+    pub fov_deg: f64,            // default 20.0
+    pub seed: u64,
+    pub steps_ss: i32,           // default 12
+    pub steps_512: i32,          // default 12
+    pub steps_1024: i32,         // default 12
+    pub target_res: i32,         // default 1024
+}
+
+@derive(Show)
+pub struct Pixal3DBenchStats {
+    pub dino_ms: f64,
+    pub stage1_ss_ms: f64,
+    pub stage2_512_ms: f64,
+    pub stage3_1024_ms: f64,
+    pub shape_vae_ms: f64,
+    pub total_ms: f64,
+    pub peak_vram_mb: f64,
+    pub num_voxels_32: u64,
+    pub num_voxels_64: u64,
+    pub num_verts: u64,
+    pub num_faces: u64,
+}
+
+priv fn p3_now_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000.0
+}
+
+priv fn p3_track_vram(mut peak: f64) needs { pf_cuda.CudaApi } {
+    let cur = pf_cuda.vram_used_mb()
+    if cur > peak { peak = cur }
+}
+
+@overflow(wrap)
+priv fn p3_splitmix64(mut s: u64) -> u64 {
+    s = s + 0x9E3779B97F4A7C15u64
+    let z = s
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn p3_gaussian_f32_bytes(seed: u64, count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(count * 4u64)
+    let st = seed ^ 0x5A5AA5A576543210u64
+    let i: u64 = 0u64
+    while i < count {
+        let r1 = p3_splitmix64(mut st)
+        let r2 = p3_splitmix64(mut st)
+        let u1 = ((r1 >> 11u64).to_f64() + 0.5) / 9007199254740992.0
+        let u2 = ((r2 >> 11u64).to_f64() + 0.5) / 9007199254740992.0
+        let mag = std.f64.sqrt(-2.0 * std.f64.ln(u1))
+        let ang = 6.28318530717958647692 * u2
+        b.push_u32_le(std.f32.to_bits((mag * std.f64.cos(ang)).to_f32()))
+        i += 1u64
+        if i < count {
+            b.push_u32_le(std.f32.to_bits((mag * std.f64.sin(ang)).to_f32()))
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Exact ComfyUI `ModelSamplingDiscreteFlow` / `ModelSamplingSD3(shift)` linear sigma schedule (`1.0 -> 0.0`).
+pub fn sd3_flow_sigmas(steps: i32, shift: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity((steps + 1i32).to_u64())
+    for i in 0i32..steps {
+        let t = 1.0 - (i.to_f64() / steps.to_f64())
+        let sig = (shift * t) / (1.0 + (shift - 1.0) * t)
+        out.push(sig)
+    }
+    out.push(0.0)
+    out
+}
+
+/// Exact `TimestepEmbedder.timestep_embedding(sigma * 1000.0, 256)` -> `[cos, sin]` F32[256].
+priv fn p3_timestep_sincos(sigma: f64) -> Vec<f32> {
+    let t = sigma * 1000.0
+    let half = 128i32
+    let ln10k = 9.210340371976184
+    let cos_v: Vec<f32> = Vec.with_capacity(128u64)
+    let sin_v: Vec<f32> = Vec.with_capacity(128u64)
+    for k in 0i32..half {
+        let freq = std.f64.exp(-ln10k * k.to_f64() / 128.0)
+        let a = t * freq
+        cos_v.push(std.f64.cos(a).to_f32())
+        sin_v.push(std.f64.sin(a).to_f32())
+    }
+    let out: Vec<f32> = Vec.with_capacity(256u64)
+    for k in 0u64..128u64 { out.push(cos_v[k]) }
+    for k in 0u64..128u64 { out.push(sin_v[k]) }
+    out
+}
+
+/// Exact Z-up orbit `w2c_12` (row-major 3x4 inverse of `_orbit_camera_to_world(az_deg, 0, dist)`).
+priv fn orbit_w2c_12(az_deg: f64, dist: f64) -> Vec<f32> {
+    let az = az_deg * 0.017453292519943295
+    let sa = std.f64.sin(az)
+    let ca = std.f64.cos(az)
+    // back = [sin(az), -cos(az), 0], right = [cos(az), sin(az), 0], up = back x right = [0, 0, 1]
+    // c2w R columns = [right, up, back], t = back * dist
+    // w2c R = R^T (rows = [right, up, back]), w2c t = -R^T * (back * dist) = [0, 0, -dist]!
+    [
+        ca.to_f32(), sa.to_f32(), 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        sa.to_f32(), (-ca).to_f32(), 0.0f32, (-dist).to_f32(),
+    ]
+}
+
+priv fn view_azimuth_deg(name: str) -> f64 {
+    if name == "left" { 90.0 }
+    else if name == "back" { 180.0 }
+    else if name == "right" { 270.0 }
+    else { 0.0 }
+}
+
+/// Loads PNG/JPG, extracts razor-sharp foreground matte with Pure-Blood GPU BiRefNet,
+/// and crops to `[512x512]` & `[1024x1024]` black-bg squares (pad=1.1)!
+priv fn load_view_cropped_pair_birefnet(
+    br: view blood_vision.BiRefNetModel,
+    path: str,
+    stream: u64,
+) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs, pf_cuda.CudaApi } fails { Pixal3DError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail .Io("failed reading view: ${path}") }
+    let im: image.Image = try { image.decode(raw, image.Caps {})? } catch { _ => fail .Io("failed decoding image: ${path}") }
+    let w = im.w.to_i32()
+    let h = im.h.to_i32()
+    let n_px = w.to_u64() * h.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity(n_px * 3u64)
+    let has_alpha = false
+    let alpha_mask: Vec<u8> = Vec.with_capacity(n_px)
+    for i in 0u64..n_px {
+        let a = im.pixels[i * 4u64 + 3u64]
+        if a < 250u8 { has_alpha = true }
+        alpha_mask.push(a)
+        rgb.push(im.pixels[i * 4u64])
+        rgb.push(im.pixels[i * 4u64 + 1u64])
+        rgb.push(im.pixels[i * 4u64 + 2u64])
+    }
+    let mask_v = if has_alpha {
+        move alpha_mask
+    } else {
+        try { blood_vision.run_birefnet_mask(br, rgb.view_of(), w, h, stream)? } catch { e => fail .Vision(move e) }
+    }
+    let c512 = try { blood_vision.crop_to_mask_square(rgb.view_of(), mask_v.view_of(), w, h, 512i32, 1.1, 0u8)? } catch { e => fail .Vision(move e) }
+    let c1024 = try { blood_vision.crop_to_mask_square(rgb.view_of(), mask_v.view_of(), w, h, 1024i32, 1.1, 0u8)? } catch { e => fail .Vision(move e) }
+    (move c512, move c1024)
+}
+
+priv fn compute_proj_feats_gpu(
+    naf: view blood_vision.DinoV3NafModel,
+    coords_xyz: [i32],
+    coord_res: i32,
+    use_hr_naf: bool,
+    img_res: i32,
+    fm_res: i32,
+    views_rgb: [Vec<u8>],      // each [img_res * img_res * 3]
+    views_fm: [Vec<u8>],       // each [fm_res * fm_res * 1024 * 2] BF16
+    w2c_list: [Vec<f32>],
+    fov_rad: f64,
+    mut work: pf_cuda.VramArena,
+    out_proj_bf16: pf_cuda.GpuSlice, // [N, 1024 or 2048] BF16
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let n = (coords_xyz.len() / 3u64).to_i32()
+    let nu = n.to_u64()
+    let proj_ch = if use_hr_naf { 2048i32 } else { 1024i32 }
+    let n_views = views_fm.len()
+    let w_mul = (1.0 / n_views.to_f64()).to_f32()
+    let focal_px = (0.5 / std.f64.tan(fov_rad * 0.5) * img_res.to_f64()).to_f32()
+
+    let io_a = try { pf_cuda.arena_create(768u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move io_a)
+
+    let d_coords = try { pf_cuda.arena_alloc(mut io_a, nu * 3u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+    p3_upload_i32(d_coords, coords_xyz)?
+    let d_acc_f32 = try { pf_cuda.arena_alloc(mut io_a, nu * proj_ch.to_u64() * 4u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.memset_zero(d_acc_f32, d_acc_f32.bytes)? } catch { e => fail .Cuda(move e) }
+
+    let d_w2c = try { pf_cuda.arena_alloc(mut io_a, 12u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+    let d_fm = try { pf_cuda.arena_alloc(mut io_a, (fm_res * fm_res).to_u64() * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let d_rgb = if use_hr_naf {
+        try { pf_cuda.arena_alloc(mut io_a, (img_res * img_res).to_u64() * 3u64)? } catch { e => fail .Cuda(move e) }
+    } else { p3_empty() }
+    let d_hr = if use_hr_naf {
+        try { pf_cuda.arena_alloc(mut io_a, 512u64 * 512u64 * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    } else { p3_empty() }
+
+    for vi in 0u64..n_views {
+        p3_upload_f32(d_w2c, w2c_list[vi].view_of())?
+        try { pf_cuda.copy_h2d_bytes(d_fm, views_fm[vi].view_of())? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.backproj_sample_bf16(d_coords, d_fm, d_w2c, focal_px, 1.0f32, img_res.to_f32(), fm_res, fm_res, 1024i32, n, coord_res, d_acc_f32, proj_ch, 0i32, w_mul, stream)? } catch { e => fail .Kernel(move e) }
+        if use_hr_naf {
+            try { pf_cuda.copy_h2d_bytes(d_rgb, views_rgb[vi].view_of())? } catch { e => fail .Cuda(move e) }
+            try { blood_vision.upsample_naf_gpu(naf, d_rgb, img_res, img_res, d_fm, fm_res, fm_res, 512i32, 512i32, mut work, d_hr, stream)? } catch { e => fail .Vision(move e) }
+            try { pf_kernels.backproj_sample_bf16(d_coords, d_hr, d_w2c, focal_px, 1.0f32, img_res.to_f32(), 512i32, 512i32, 1024i32, n, coord_res, d_acc_f32, proj_ch, 1024i32, w_mul, stream)? } catch { e => fail .Kernel(move e) }
+        }
+        pf_cuda.sync()
+    }
+    try { pf_kernels.f32_to_bf16(d_acc_f32, out_proj_bf16, nu * proj_ch.to_u64(), stream)? } catch { e => fail .Kernel(move e) }
+    pf_cuda.sync()
+}
+
+/// Runs ONE Pixal3D flow-matching stage (Euler + shift + CFG + CFGOverride + RescaleCFG!) and returns `[N * in_ch]` F32 on host!
+priv fn run_pixal3d_flow_stage(
+    ckpt_path: str,
+    sub_prefix: str,
+    coords_xyz: [i32],
+    global_ctx_bf16_bytes: [u8], // [5, 1024] BF16
+    proj_feats_bf16: pf_cuda.GpuSlice,
+    steps: i32,
+    shift: f64,
+    cfg_scale: f32,
+    cfg_off_percent: f64,
+    rescale_mult: f32,
+    seed: u64,
+    mut peak_vram: f64,
+    stream: u64,
+) -> Vec<f32> needs { std.sys.Fs, pf_cuda.CudaApi } fails { Pixal3DError } {
+    let model = load_pixal3d_submodel(ckpt_path, sub_prefix)?
+    defer destroy_pixal3d_flow(move model)
+
+    let n_tok = (coords_xyz.len() / 3u64).to_i32()
+    let nu = n_tok.to_u64()
+    let in_ch = model.in_channels
+    let tot_elems = nu * in_ch.to_u64()
+    let n_ctx = 5i32
+
+    // Exact peak in pixal3d_forward_step is ~46.1 KB/token -> allocate 54 KB/token + 64 MiB headroom
+    let work_bytes = pf_cuda.align_up(nu * 54000u64 + 64u64 * 1024u64 * 1024u64, 4096u64)
+    let work = try { pf_cuda.arena_create(work_bytes)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move work)
+
+    let io_bytes = pf_cuda.align_up(tot_elems * 12u64 + nu * 64u64 * 8u64 + nu * model.proj_channels.to_u64() * 2u64 + 16u64 * 1024u64 * 1024u64, 4096u64)
+    let io_a = try { pf_cuda.arena_create(io_bytes)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move io_a)
+    p3_track_vram(mut peak_vram)
+
+    let (cos_h, sin_h) = build_pixal3d_rope_3d(coords_xyz)
+    let cos_g = try { pf_cuda.arena_alloc(mut io_a, cos_h.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+    let sin_g = try { pf_cuda.arena_alloc(mut io_a, sin_h.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+    p3_upload_f32(cos_g, cos_h.view_of())?
+    p3_upload_f32(sin_g, sin_h.view_of())?
+
+    let d_ctx_pos = try { pf_cuda.arena_alloc(mut io_a, global_ctx_bf16_bytes.len())? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.copy_h2d_bytes(d_ctx_pos, global_ctx_bf16_bytes)? } catch { e => fail .Cuda(move e) }
+    let d_ctx_neg = try { pf_cuda.arena_alloc(mut io_a, global_ctx_bf16_bytes.len())? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.memset_zero(d_ctx_neg, d_ctx_neg.bytes)? } catch { e => fail .Cuda(move e) }
+    let d_proj_neg = try { pf_cuda.arena_alloc(mut io_a, proj_feats_bf16.bytes)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.memset_zero(d_proj_neg, d_proj_neg.bytes)? } catch { e => fail .Cuda(move e) }
+
+    let x_f32 = try { pf_cuda.arena_alloc(mut io_a, tot_elems * 4u64)? } catch { e => fail .Cuda(move e) }
+    let x_bf16 = try { pf_cuda.arena_alloc(mut io_a, tot_elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    let vc_bf16 = try { pf_cuda.arena_alloc(mut io_a, tot_elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    let vu_bf16 = try { pf_cuda.arena_alloc(mut io_a, tot_elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    let t_f32 = try { pf_cuda.arena_alloc(mut io_a, 256u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+    let t_bf16 = try { pf_cuda.arena_alloc(mut io_a, 256u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+
+    let noise = p3_gaussian_f32_bytes(seed, tot_elems)
+    try { pf_cuda.copy_h2d_bytes(x_f32, noise.view_of())? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.f32_to_bf16(x_f32, x_bf16, tot_elems, stream)? } catch { e => fail .Kernel(move e) }
+
+    let sigmas = sd3_flow_sigmas(steps, shift)
+    // Exact CFGOverride(start_percent=cfg_off_percent) sigma cutoff!
+    let cutoff_t = 1.0 - cfg_off_percent
+    let cutoff_sigma = (shift * cutoff_t) / (1.0 + (shift - 1.0) * cutoff_t)
+
+    for si in 0u64..steps.to_u64() {
+        let s_cur = sigmas[si]
+        let s_next = sigmas[si + 1u64]
+        let dt = (s_next - s_cur).to_f32()
+        let th = p3_timestep_sincos(s_cur)
+        p3_upload_f32(t_f32, th.view_of())?
+        try { pf_kernels.f32_to_bf16(t_f32, t_bf16, 256u64, stream)? } catch { e => fail .Kernel(move e) }
+
+        pixal3d_forward_step(model, x_bf16, d_ctx_pos, proj_feats_bf16, t_bf16, cos_g, sin_g, n_tok, n_ctx, mut work, vc_bf16, stream)?
+        let do_cfg = cfg_scale > 1.001f32 && s_cur > cutoff_sigma
+        if do_cfg {
+            pixal3d_forward_step(model, x_bf16, d_ctx_neg, d_proj_neg, t_bf16, cos_g, sin_g, n_tok, n_ctx, mut work, vu_bf16, stream)?
+            try { pf_kernels.rescale_cfg_euler_step_f32(x_f32, vc_bf16, vu_bf16, x_bf16.ptr, tot_elems, s_cur.to_f32(), dt, cfg_scale, rescale_mult, stream)? } catch { e => fail .Kernel(move e) }
+        } else {
+            try { pf_kernels.flow_euler_step_f32(x_f32, vc_bf16, x_bf16.ptr, tot_elems, dt, stream)? } catch { e => fail .Kernel(move e) }
+        }
+        pf_cuda.sync()
+    }
+
+    let out_bytes: Vec<u8> = Vec.with_capacity(tot_elems * 4u64)
+    for _ in 0u64..(tot_elems * 4u64) { out_bytes.push(0u8) }
+    try { pf_cuda.copy_d2h_bytes(mut out_bytes.items.slice_mut(0u64, tot_elems * 4u64), x_f32)? } catch { e => fail .Cuda(move e) }
+    let out_f32: Vec<f32> = Vec.with_capacity(tot_elems)
+    for i in 0u64..tot_elems {
+        let b0 = out_bytes[i * 4u64 + 0u64].to_u32()
+        let b1 = out_bytes[i * 4u64 + 1u64].to_u32()
+        let b2 = out_bytes[i * 4u64 + 2u64].to_u32()
+        let b3 = out_bytes[i * 4u64 + 3u64].to_u32()
+        out_f32.push(std.f32.from_bits(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)))
+    }
+    out_f32
+}
+
+priv fn p3_encode_f32_to_bf16_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    for i in 0u64..vals.len() {
+        let bits = std.f32.to_bits(vals[i])
+        let bf = ((bits + 0x7FFFu32 + ((bits >> 16u32) & 1u32)) >> 16u32).to_u16()
+        b.push_u16_le(bf)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Runs the ENTIRE Pure-Blood Pixal3D Multi-View 1024^3 3D Geometry Engine on RX 7900 XT!
+pub fn run_pixal3d_multiview_to_mesh(
+    paths: Pixal3DPaths,
+    cfg: Pixal3DConfig,
+) -> (RawMesh3D, Pixal3DBenchStats) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, pf_cuda.CudaApi } fails { Pixal3DError } {
+    if cfg.view_paths.is_empty() { fail .InvalidConfig("no views provided") }
+    let t_all0 = p3_now_ms()
+    let _gpu = try { pf_cuda.init_cuda()? } catch { e => fail .Cuda(move e) }
+    let stream = pf_cuda.compute_stream()
+    let peak_vram: f64 = pf_cuda.vram_used_mb()
+
+    let n_views = cfg.view_paths.len()
+    let fov_rad = cfg.fov_deg * 0.017453292519943295
+    let cam_dist = 1.1 * 0.5 / std.f64.tan(fov_rad * 0.5)
+    let base_az = if !cfg.view_names.is_empty() { view_azimuth_deg(cfg.view_names[0u64]) } else { 0.0 }
+
+    let views_512: Vec<Vec<u8>> = []
+    let views_1024: Vec<Vec<u8>> = []
+    let w2c_list: Vec<Vec<f32>> = []
+    {
+        let br = try { blood_vision.load_birefnet(blood_vision.default_birefnet_path())? } catch { e => fail .Vision(move e) }
+        defer blood_vision.destroy_birefnet(move br)
+        p3_track_vram(mut peak_vram)
+        for vi in 0u64..n_views {
+            let (c512, c1024) = load_view_cropped_pair_birefnet(br, cfg.view_paths[vi], stream)?
+            views_512.push(move c512)
+            views_1024.push(move c1024)
+            let vname = if vi < cfg.view_names.len() { cfg.view_names[vi] } else { "front" }
+            let az = view_azimuth_deg(vname) - base_az
+            w2c_list.push(orbit_w2c_12(az, cam_dist))
+        }
+    }
+
+    // ========================================================================
+    // PHASE 1: Pure-Blood DINOv3-L/16 (512 & 1024, skip_norm_elementwise=true) -> FREE DINOv3!
+    // ========================================================================
+    let t_d0 = p3_now_ms()
+    let fm_512_list: Vec<Vec<u8>> = []
+    let fm_1024_list: Vec<Vec<u8>> = []
+    let g512_acc: Vec<f32> = Vec.with_capacity(5u64 * 1024u64)
+    let g1024_acc: Vec<f32> = Vec.with_capacity(5u64 * 1024u64)
+    for _ in 0u64..(5u64 * 1024u64) { g512_acc.push(0.0f32); g1024_acc.push(0.0f32) }
+
+    {
+        let dino = try { blood_vision.load_dinov3_naf(paths.dinov3_naf_ckpt)? } catch { e => fail .Vision(move e) }
+        defer blood_vision.destroy_dinov3_naf(move dino)
+        let d_work = try { pf_cuda.arena_create(512u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move d_work)
+        let d_io = try { pf_cuda.arena_create(32u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move d_io)
+        p3_track_vram(mut peak_vram)
+
+        let inv_v = (1.0 / n_views.to_f64()).to_f32()
+        for vi in 0u64..n_views {
+            // 512x512 -> 5 + 1024 tokens
+            pf_cuda.arena_reset(mut d_io)
+            let g_rgb5 = try { pf_cuda.arena_alloc(mut d_io, 512u64 * 512u64 * 3u64)? } catch { e => fail .Cuda(move e) }
+            let g_tok5 = try { pf_cuda.arena_alloc(mut d_io, 1029u64 * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_h2d_bytes(g_rgb5, views_512[vi].view_of())? } catch { e => fail .Cuda(move e) }
+            try { blood_vision.encode_dinov3_gpu(dino, g_rgb5, 512i32, 512i32, true, mut d_work, g_tok5, stream)? } catch { e => fail .Vision(move e) }
+            pf_cuda.sync()
+
+            let h_tok5: Vec<u8> = Vec.with_capacity(1029u64 * 1024u64 * 2u64)
+            for _ in 0u64..(1029u64 * 1024u64 * 2u64) { h_tok5.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_tok5.items.slice_mut(0u64, 1029u64 * 1024u64 * 2u64), g_tok5)? } catch { e => fail .Cuda(move e) }
+            for i in 0u64..(5u64 * 1024u64) {
+                let v = bf16_bits_to_f32(h_tok5[i * 2u64].to_u16() | (h_tok5[i * 2u64 + 1u64].to_u16() << 8u16))
+                g512_acc[i] += v * inv_v
+            }
+            let fm5 = h_tok5[(5u64 * 1024u64 * 2u64)..(1029u64 * 1024u64 * 2u64)].to_vec()
+            fm_512_list.push(move fm5)
+
+            // 1024x1024 -> 5 + 4096 tokens
+            pf_cuda.arena_reset(mut d_io)
+            let g_rgb10 = try { pf_cuda.arena_alloc(mut d_io, 1024u64 * 1024u64 * 3u64)? } catch { e => fail .Cuda(move e) }
+            let g_tok10 = try { pf_cuda.arena_alloc(mut d_io, 4101u64 * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_h2d_bytes(g_rgb10, views_1024[vi].view_of())? } catch { e => fail .Cuda(move e) }
+            try { blood_vision.encode_dinov3_gpu(dino, g_rgb10, 1024i32, 1024i32, true, mut d_work, g_tok10, stream)? } catch { e => fail .Vision(move e) }
+            pf_cuda.sync()
+
+            let h_tok10: Vec<u8> = Vec.with_capacity(4101u64 * 1024u64 * 2u64)
+            for _ in 0u64..(4101u64 * 1024u64 * 2u64) { h_tok10.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_tok10.items.slice_mut(0u64, 4101u64 * 1024u64 * 2u64), g_tok10)? } catch { e => fail .Cuda(move e) }
+            for i in 0u64..(5u64 * 1024u64) {
+                let v = bf16_bits_to_f32(h_tok10[i * 2u64].to_u16() | (h_tok10[i * 2u64 + 1u64].to_u16() << 8u16))
+                g1024_acc[i] += v * inv_v
+            }
+            let fm10 = h_tok10[(5u64 * 1024u64 * 2u64)..(4101u64 * 1024u64 * 2u64)].to_vec()
+            fm_1024_list.push(move fm10)
+        }
+    }
+    let g512_bf16 = p3_encode_f32_to_bf16_bytes(g512_acc.view_of())
+    let g1024_bf16 = p3_encode_f32_to_bf16_bytes(g1024_acc.view_of())
+    let dino_ms = p3_now_ms() - t_d0
+
+    // Keep ONLY the tiny 4 MB NAF ImageEncoder in VRAM for fast on-the-fly stage back-projections!
+    let naf = try { blood_vision.load_naf_only(paths.dinov3_naf_ckpt)? } catch { e => fail .Vision(move e) }
+    defer blood_vision.destroy_dinov3_naf(move naf)
+
+    // ========================================================================
+    // PHASE 2: Stage 1 Structure (16^3 dense, shift=5.0, CFG=7.5, Rescale=0.7) -> struct_dec -> 32^3 coords!
+    // ========================================================================
+    let t_s1 = p3_now_ms()
+    let ss_coords: Vec<i32> = Vec.with_capacity(4096u64 * 3u64)
+    for x in 0i32..16i32 {
+        for y in 0i32..16i32 {
+            for z in 0i32..16i32 {
+                ss_coords.push(x); ss_coords.push(y); ss_coords.push(z)
+            }
+        }
+    }
+    let ss_lat_f32: Vec<f32> = {
+        let p_arena = try { pf_cuda.arena_create(16u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move p_arena)
+        let n_work = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move n_work)
+        let ss_proj = try { pf_cuda.arena_alloc(mut p_arena, 4096u64 * 1024u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+        compute_proj_feats_gpu(naf, ss_coords.view_of(), 16i32, false, 512i32, 32i32, views_512.view_of(), fm_512_list.view_of(), w2c_list.view_of(), fov_rad, mut n_work, ss_proj, stream)?
+        run_pixal3d_flow_stage(paths.pixal3d_mv_ckpt, "model.structure_model.", ss_coords.view_of(), g512_bf16.view_of(), ss_proj, cfg.steps_ss, 5.0, 7.5f32, 0.667, 0.7f32, cfg.seed + 1u64, mut peak_vram, stream)?
+    }
+    let ss_bf16 = p3_encode_f32_to_bf16_bytes(ss_lat_f32.view_of())
+
+    let coords_32: Vec<i32> = {
+        let sdec = load_struct_decoder(paths.shape_vae_ckpt)?
+        defer destroy_struct_decoder(move sdec)
+        let s_work = try { pf_cuda.arena_create(256u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move s_work)
+        let s_in = try { pf_cuda.arena_create(1u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move s_in)
+        let g_ss = try { pf_cuda.arena_alloc(mut s_in, ss_bf16.len())? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.copy_h2d_bytes(g_ss, ss_bf16.view_of())? } catch { e => fail .Cuda(move e) }
+        let (c32, _c64) = decode_structure_coords(sdec, g_ss, mut s_work, stream)?
+        move c32
+    }
+    let num_vox_32 = coords_32.len() / 3u64
+    let stage1_ss_ms = p3_now_ms() - t_s1
+
+    // ========================================================================
+    // PHASE 3: Stage 2 Shape-512 (32^3 sparse, shift=3.0, CFG=7.5, Rescale=0.5) -> upsample -> 64^3 coords!
+    // ========================================================================
+    let t_s2 = p3_now_ms()
+    let slat_512_f32: Vec<f32> = {
+        let p_bytes = pf_cuda.align_up(num_vox_32 * 2048u64 * 2u64 + 1024u64 * 1024u64, 4096u64)
+        let p_arena = try { pf_cuda.arena_create(p_bytes)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move p_arena)
+        let n_work = try { pf_cuda.arena_create(1024u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move n_work)
+        let p512 = try { pf_cuda.arena_alloc(mut p_arena, num_vox_32 * 2048u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+        compute_proj_feats_gpu(naf, coords_32.view_of(), 32i32, true, 512i32, 32i32, views_512.view_of(), fm_512_list.view_of(), w2c_list.view_of(), fov_rad, mut n_work, p512, stream)?
+        run_pixal3d_flow_stage(paths.pixal3d_mv_ckpt, "model.img2shape_512.", coords_32.view_of(), g512_bf16.view_of(), p512, cfg.steps_512, 3.0, 7.5f32, 0.769, 0.5f32, cfg.seed + 2u64, mut peak_vram, stream)?
+    }
+    let slat_512_denorm = denormalize_shape_slat_to_bf16_bytes(slat_512_f32.view_of(), num_vox_32.to_i32())
+
+    let coords_64: Vec<i32> = {
+        let shdec = load_shape_decoder(paths.shape_vae_ckpt)?
+        defer destroy_shape_decoder(move shdec)
+        p3_track_vram(mut peak_vram)
+        upsample_shape_coords_512_to_1024(shdec, slat_512_denorm.view_of(), coords_32.view_of(), cfg.target_res, stream)?
+    }
+    let num_vox_64 = coords_64.len() / 3u64
+    let stage2_512_ms = p3_now_ms() - t_s2
+
+    // ========================================================================
+    // PHASE 4: Stage 3 Shape-1024 (64^3 sparse, shift=3.0, CFG=7.5, Rescale=0.5)!
+    // ========================================================================
+    let t_s3 = p3_now_ms()
+    let coord_res_hr = cfg.target_res / 16i32
+    let slat_1024_f32: Vec<f32> = {
+        let p_bytes = pf_cuda.align_up(num_vox_64 * 2048u64 * 2u64 + 1024u64 * 1024u64, 4096u64)
+        let p_arena = try { pf_cuda.arena_create(p_bytes)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move p_arena)
+        let n_work = try { pf_cuda.arena_create(1408u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move n_work)
+        let p1024 = try { pf_cuda.arena_alloc(mut p_arena, num_vox_64 * 2048u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+        compute_proj_feats_gpu(naf, coords_64.view_of(), coord_res_hr, true, 1024i32, 64i32, views_1024.view_of(), fm_1024_list.view_of(), w2c_list.view_of(), fov_rad, mut n_work, p1024, stream)?
+        run_pixal3d_flow_stage(paths.pixal3d_mv_ckpt, "model.img2shape.", coords_64.view_of(), g1024_bf16.view_of(), p1024, cfg.steps_1024, 3.0, 7.5f32, 0.769, 0.5f32, cfg.seed + 3u64, mut peak_vram, stream)?
+    }
+    let slat_1024_denorm = denormalize_shape_slat_to_bf16_bytes(slat_1024_f32.view_of(), num_vox_64.to_i32())
+    let stage3_1024_ms = p3_now_ms() - t_s3
+
+    // ========================================================================
+    // PHASE 5: Trellis2 Shape VAE Decode (64^3 -> 1024^3) -> Watertight Y-up Mesh!
+    // ========================================================================
+    let t_sv = p3_now_ms()
+    let mesh = {
+        let shdec = load_shape_decoder(paths.shape_vae_ckpt)?
+        defer destroy_shape_decoder(move shdec)
+        p3_track_vram(mut peak_vram)
+        decode_shape_slat_to_mesh(shdec, slat_1024_denorm.view_of(), coords_64.view_of(), coord_res_hr, stream)?
+    }
+    let shape_vae_ms = p3_now_ms() - t_sv
+    let total_ms = p3_now_ms() - t_all0
+
+    let stats = Pixal3DBenchStats {
+        dino_ms,
+        stage1_ss_ms,
+        stage2_512_ms,
+        stage3_1024_ms,
+        shape_vae_ms,
+        total_ms,
+        peak_vram_mb: peak_vram,
+        num_voxels_32: num_vox_32,
+        num_voxels_64: num_vox_64,
+        num_verts: mesh.verts.len() / 3u64,
+        num_faces: mesh.faces.len() / 3u64,
+    }
+    (move mesh, stats)
+}

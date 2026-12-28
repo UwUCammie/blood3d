@@ -1,0 +1,344 @@
+namespace blood_pixal3d
+
+// 100% Pure-Blood Pixal3D Multi-View INT8 ConvRot-256 Flow DiT Engine!
+// One unified 30-block architecture (`D=1536, 12H x 128HD, MLP=8192 GELU(tanh)`) handles ALL THREE
+// Pixal3D sub-models in `pixal3d_multiview_int8_convrot.safetensors` (~1.35 GB VRAM each!):
+//   1. `model.structure_model.` (in_ch=8,  proj_ch=1024, dense 16^3 = 4096 tokens)
+//   2. `model.img2shape_512.`   (in_ch=32, proj_ch=2048, sparse 32^3 coords)
+//   3. `model.img2shape.`       (in_ch=32, proj_ch=2048, sparse 64^3 coords)
+
+pub const P3_D: i32 = 1536i32
+pub const P3_HEADS: i32 = 12i32
+pub const P3_HD: i32 = 128i32
+pub const P3_MLP: i32 = 8192i32
+pub const P3_CTX_D: i32 = 1024i32
+pub const P3_EPS: f32 = 1e-6f32
+
+@derive(Copy, Eq, Show)
+pub struct P3Linear {
+    pub is_i8: bool,
+    pub is_convrot: bool,
+    pub weight: pf_cuda.GpuSlice,
+    pub scale: pf_cuda.GpuSlice,  // F32[out_dim] for INT8
+    pub bias: pf_cuda.GpuSlice,   // BF16[out_dim]
+    pub out_dim: i32,
+    pub in_dim: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct P3Block {
+    pub modulation: pf_cuda.GpuSlice,      // BF16[9216]
+    pub norm2_w: pf_cuda.GpuSlice,         // BF16[1536]
+    pub norm2_b: pf_cuda.GpuSlice,         // BF16[1536]
+    pub self_q_norm: pf_cuda.GpuSlice,     // BF16[12, 128]
+    pub self_k_norm: pf_cuda.GpuSlice,     // BF16[12, 128]
+    pub self_qkv: P3Linear,                // [4608, 1536]
+    pub self_out: P3Linear,                // [1536, 1536]
+    pub cross_q_norm: pf_cuda.GpuSlice,    // BF16[12, 128]
+    pub cross_k_norm: pf_cuda.GpuSlice,    // BF16[12, 128]
+    pub cross_q: P3Linear,                 // [1536, 1536]
+    pub cross_kv: P3Linear,                // [3072, 1024]
+    pub cross_out: P3Linear,               // [1536, 1536]
+    pub proj_lin: P3Linear,                // [1536, 1024 or 2048]
+    pub mlp0: P3Linear,                    // [8192, 1536]
+    pub mlp2: P3Linear,                    // [1536, 8192]
+}
+
+pub linear struct Pixal3DFlowModel {
+    priv arena: pf_cuda.VramArena,
+    pub in_channels: i32,
+    pub proj_channels: i32,
+    pub input_w: pf_cuda.GpuSlice,
+    pub input_b: pf_cuda.GpuSlice,
+    pub t_mlp0_w: pf_cuda.GpuSlice,
+    pub t_mlp0_b: pf_cuda.GpuSlice,
+    pub t_mlp2_w: pf_cuda.GpuSlice,
+    pub t_mlp2_b: pf_cuda.GpuSlice,
+    pub adaln_w: pf_cuda.GpuSlice,
+    pub adaln_b: pf_cuda.GpuSlice,
+    pub blocks: Vec<P3Block>,
+    pub out_w: pf_cuda.GpuSlice,
+    pub out_b: pf_cuda.GpuSlice,
+}
+
+pub fn destroy_pixal3d_flow(move m: Pixal3DFlowModel) needs { pf_cuda.CudaApi } {
+    let Pixal3DFlowModel { arena, .. } = move m
+    pf_cuda.arena_destroy(move arena)
+}
+
+priv fn p3_load_bf16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen = pf_safetensors.tensor_byte_len(info)
+    if info.dtype == .BF16 {
+        let dst = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+        return dst
+    }
+    pf_cuda.arena_reset(mut tmp)
+    let raw = try { pf_cuda.arena_alloc(mut tmp, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let elems = if info.dtype == .F32 { blen / 4u64 } else { blen / 2u64 }
+    let dst = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    let st = pf_cuda.compute_stream()
+    if info.dtype == .F32 {
+        try { pf_kernels.f32_to_bf16(raw, dst, elems, st)? } catch { e => fail .Kernel(move e) }
+    } else {
+        try { pf_kernels.f16_to_bf16(raw, dst, elems, st)? } catch { e => fail .Kernel(move e) }
+    }
+    dst
+}
+
+priv fn p3_is_convrot(fd: std.os.Fd, hdr: pf_safetensors.SafetensorsHeader, prefix: str) -> bool needs { std.sys.Fs } {
+    let .Some(idx) = hdr.index_by_name.lookup("${prefix}.comfy_quant") else { return false }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen = pf_safetensors.tensor_byte_len(info)
+    if blen == 0u64 || blen > 1024u64 { return false }
+    let bytes = try { std.sys.Fs.read_exact_at(fd, hdr.data_base_offset + info.data_start, blen)? } catch { _ => return false }
+    let txt = try { std.text.from_utf8(bytes)? } catch { _ => return false }
+    txt.contains("\"convrot\"") && txt.contains("true")
+}
+
+priv fn p3_load_linear(
+    fd: std.os.Fd,
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    prefix: str,
+    out_dim: i32,
+    in_dim: i32,
+) -> P3Linear needs { std.sys.Fs, pf_cuda.CudaApi } fails { Pixal3DError } {
+    let w_name = "${prefix}.weight"
+    let .Some(idx) = hdr.index_by_name.lookup(w_name) else { fail .MissingWeight(w_name) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let bias = if hdr.index_by_name.contains("${prefix}.bias") {
+        p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.bias")?
+    } else { p3_empty() }
+    if info.dtype == .I8 {
+        let w = try { pf_cuda.arena_alloc(mut arena, pf_safetensors.tensor_byte_len(info))? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, w_name, w, false)? } catch { e => fail .Safetensors(move e) }
+        let sc_name = "${prefix}.weight_scale"
+        let .Some(si) = hdr.index_by_name.lookup(sc_name) else { fail .MissingWeight(sc_name) }
+        let sc = try { pf_cuda.arena_alloc(mut arena, pf_safetensors.tensor_byte_len(hdr.tensors[si]))? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, sc_name, sc, false)? } catch { e => fail .Safetensors(move e) }
+        let cr = p3_is_convrot(fd, hdr, prefix)
+        return P3Linear { is_i8: true, is_convrot: cr, weight: w, scale: sc, bias, out_dim, in_dim }
+    }
+    let w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, w_name)?
+    P3Linear { is_i8: false, is_convrot: false, weight: w, scale: p3_empty(), bias, out_dim, in_dim }
+}
+
+/// Loads ONE sub-model (`"model.structure_model."`, `"model.img2shape_512."`, or `"model.img2shape."`)
+/// from `pixal3d_multiview_int8_convrot.safetensors` (~1.35 GB VRAM — 4x less than loading all 4 at once!).
+pub fn load_pixal3d_submodel(ckpt_path: str, sub_prefix: str) -> Pixal3DFlowModel needs { std.sys.Fs, pf_cuda.CudaApi } fails { Pixal3DError } {
+    let hdr = try { pf_safetensors.read_header_from_file(ckpt_path)? } catch { e => fail .Safetensors(move e) }
+    let fd = try { std.sys.Fs.open(ckpt_path, .Read)? } catch { std.sys.IoError { .. } => fail .Io("failed to open ${ckpt_path}") }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let mapped = try { pf_cuda.mmap_open(ckpt_path)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+
+    let .Some(in_i) = hdr.index_by_name.lookup("${sub_prefix}input_layer.weight") else { fail .MissingWeight("${sub_prefix}input_layer.weight") }
+    let in_ch = hdr.tensors[in_i].shape[1u64].to_i32()
+    let .Some(pr_i) = hdr.index_by_name.lookup("${sub_prefix}blocks.0.cross_attn.proj_linear.weight") else { fail .MissingWeight("${sub_prefix}blocks.0.cross_attn.proj_linear.weight") }
+    let proj_ch = hdr.tensors[pr_i].shape[1u64].to_i32()
+
+    let est: u64 = 0u64
+    for i in 0u64..hdr.tensors.len() {
+        let inf: view pf_safetensors.TensorInfo = hdr.tensors[i]
+        if inf.name.starts_with(sub_prefix) && !inf.name.ends_with(".comfy_quant") {
+            est += pf_cuda.align_up(pf_safetensors.tensor_byte_len(inf), 256u64)
+        }
+    }
+    let arena = try { pf_cuda.arena_create(est + 32u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    errdefer pf_cuda.arena_destroy(move arena)
+    let tmp = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move tmp)
+
+    let input_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}input_layer.weight")?
+    let input_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}input_layer.bias")?
+    let t_mlp0_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}t_embedder.mlp.0.weight")?
+    let t_mlp0_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}t_embedder.mlp.0.bias")?
+    let t_mlp2_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}t_embedder.mlp.2.weight")?
+    let t_mlp2_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}t_embedder.mlp.2.bias")?
+    let adaln_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}adaLN_modulation.1.weight")?
+    let adaln_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}adaLN_modulation.1.bias")?
+
+    let blocks: Vec<P3Block> = Vec.with_capacity(30u64)
+    let bi: i32 = 0i32
+    while hdr.index_by_name.contains("${sub_prefix}blocks.${bi}.modulation") {
+        let bp = "${sub_prefix}blocks.${bi}"
+        blocks.push(P3Block {
+            modulation: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.modulation")?,
+            norm2_w: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.norm2.weight")?,
+            norm2_b: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.norm2.bias")?,
+            self_q_norm: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.self_attn.q_rms_norm.gamma")?,
+            self_k_norm: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.self_attn.k_rms_norm.gamma")?,
+            self_qkv: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.self_attn.to_qkv", P3_D * 3i32, P3_D)?,
+            self_out: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.self_attn.to_out", P3_D, P3_D)?,
+            cross_q_norm: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.cross_attn.cross_attn_block.q_rms_norm.gamma")?,
+            cross_k_norm: p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${bp}.cross_attn.cross_attn_block.k_rms_norm.gamma")?,
+            cross_q: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.cross_attn.cross_attn_block.to_q", P3_D, P3_D)?,
+            cross_kv: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.cross_attn.cross_attn_block.to_kv", P3_D * 2i32, P3_CTX_D)?,
+            cross_out: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.cross_attn.cross_attn_block.to_out", P3_D, P3_D)?,
+            proj_lin: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.cross_attn.proj_linear", P3_D, proj_ch)?,
+            mlp0: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.mlp.mlp.0", P3_MLP, P3_D)?,
+            mlp2: p3_load_linear(fd, hdr, mapped, mut arena, mut tmp, "${bp}.mlp.mlp.2", P3_D, P3_MLP)?,
+        })
+        bi += 1i32
+    }
+    let out_w = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}out_layer.weight")?
+    let out_b = p3_load_bf16(hdr, mapped, mut arena, mut tmp, "${sub_prefix}out_layer.bias")?
+    pf_cuda.sync()
+
+    Pixal3DFlowModel {
+        arena: move arena, in_channels: in_ch, proj_channels: proj_ch,
+        input_w, input_b, t_mlp0_w, t_mlp0_b, t_mlp2_w, t_mlp2_b,
+        adaln_w, adaln_b, blocks, out_w, out_b,
+    }
+}
+
+/// Builds 3D pairwise RoPE `(cos, sin)` tables `[N, 64]` for `coords: [N * 3]` (x, y, z) matching `SparseRotaryPositionEmbedder(hd=128, dim=3)`.
+pub fn build_pixal3d_rope_3d(coords_xyz: [i32]) -> (Vec<f32>, Vec<f32>) {
+    let n = coords_xyz.len() / 3u64
+    let freq_dim = 21i32 // 128 / 2 / 3 = 21 -> 3*21 = 63, pad 1 zero -> 64!
+    let freqs: Vec<f64> = Vec.with_capacity(freq_dim.to_u64())
+    for k in 0i32..freq_dim {
+        freqs.push(1.0 / std.f64.pow(10000.0, k.to_f64() / freq_dim.to_f64()))
+    }
+    let cos_v: Vec<f32> = Vec.with_capacity(n * 64u64)
+    let sin_v: Vec<f32> = Vec.with_capacity(n * 64u64)
+    for i in 0u64..n {
+        let cx = coords_xyz[i * 3u64 + 0u64].to_f64()
+        let cy = coords_xyz[i * 3u64 + 1u64].to_f64()
+        let cz = coords_xyz[i * 3u64 + 2u64].to_f64()
+        for k in 0u64..21u64 { let a = cx * freqs[k]; cos_v.push(std.f64.cos(a).to_f32()); sin_v.push(std.f64.sin(a).to_f32()) }
+        for k in 0u64..21u64 { let a = cy * freqs[k]; cos_v.push(std.f64.cos(a).to_f32()); sin_v.push(std.f64.sin(a).to_f32()) }
+        for k in 0u64..21u64 { let a = cz * freqs[k]; cos_v.push(std.f64.cos(a).to_f32()); sin_v.push(std.f64.sin(a).to_f32()) }
+        // 64th pair padded with phase=0 -> cos=1, sin=0
+        cos_v.push(1.0f32); sin_v.push(0.0f32)
+    }
+    (cos_v, sin_v)
+}
+
+priv fn p3_run_linear(
+    lin: P3Linear,
+    x_bf16: pf_cuda.GpuSlice,
+    out_bf16: pf_cuda.GpuSlice,
+    res_ptr: u64,
+    gate_ptr: u64,
+    m: i32,
+    q_i8: pf_cuda.GpuSlice,
+    row_sc: pf_cuda.GpuSlice,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    if lin.is_i8 {
+        if lin.is_convrot {
+            try { pf_kernels.quant_bf16_to_i8_convrot256(x_bf16, q_i8, row_sc, m, lin.in_dim, stream)? } catch { e => fail .Kernel(move e) }
+        } else {
+            try { pf_kernels.quant_bf16_to_i8_rowwise(x_bf16, q_i8, row_sc, m, lin.in_dim, stream)? } catch { e => fail .Kernel(move e) }
+        }
+        try { pf_kernels.gemm_i8_dequant_bf16(q_i8, lin.weight, row_sc, lin.scale, lin.bias.ptr, res_ptr, gate_ptr, out_bf16, m, lin.out_dim, lin.in_dim, true, stream)? } catch { e => fail .Kernel(move e) }
+    } else {
+        let beta = if res_ptr != 0u64 && gate_ptr == 0u64 { 1.0f32 } else { 0.0f32 }
+        try { pf_cuda.gemm_bf16_bias(x_bf16, lin.weight, lin.bias.ptr, if gate_ptr == 0u64 { res_ptr } else { 0u64 }, out_bf16, m, lin.out_dim, lin.in_dim, true, beta)? } catch { e => fail .Cuda(move e) }
+        if gate_ptr != 0u64 && res_ptr != 0u64 {
+            try { pf_kernels.add_bias_residual_bf16(out_bf16, 0u64, res_ptr, gate_ptr, m, lin.out_dim, stream)? } catch { e => fail .Kernel(move e) }
+        }
+    }
+}
+
+/// Runs ONE Pixal3D 30-block DiT forward step on `n_tok` tokens (`x_in_bf16: [n_tok, in_ch]`)
+/// conditioned on `global_ctx: [n_ctx, 1024]` and `proj_feats: [n_tok, proj_ch]`, writing `[n_tok, in_ch]` into `out_vel_bf16`!
+pub fn pixal3d_forward_step(
+    m: view Pixal3DFlowModel,
+    x_in_bf16: pf_cuda.GpuSlice,
+    global_ctx_bf16: pf_cuda.GpuSlice,
+    proj_feats_bf16: pf_cuda.GpuSlice,
+    t_sincos_bf16: pf_cuda.GpuSlice, // [1, 256] BF16 (timestep_embedding(sigma * 1000))
+    cos_3d: pf_cuda.GpuSlice,        // [n_tok, 64] F32
+    sin_3d: pf_cuda.GpuSlice,        // [n_tok, 64] F32
+    n_tok: i32,
+    n_ctx: i32,
+    mut work: pf_cuda.VramArena,
+    out_vel_bf16: pf_cuda.GpuSlice,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    pf_cuda.arena_reset(mut work)
+    let nt = n_tok.to_u64()
+    let nc = n_ctx.to_u64()
+    let d_b = P3_D.to_u64() * 2u64
+    let attn_scale: f32 = 0.0883883476f32 // 1 / sqrt(128)
+
+    let x = try { pf_cuda.arena_alloc(mut work, nt * d_b)? } catch { e => fail .Cuda(move e) }
+    let h_nrm = try { pf_cuda.arena_alloc(mut work, nt * d_b)? } catch { e => fail .Cuda(move e) }
+    let qkv = try { pf_cuda.arena_alloc(mut work, nt * 3u64 * d_b)? } catch { e => fail .Cuda(move e) }
+    let kv_ctx = try { pf_cuda.arena_alloc(mut work, nc * 2u64 * d_b)? } catch { e => fail .Cuda(move e) }
+    let ao = try { pf_cuda.arena_alloc(mut work, nt * d_b)? } catch { e => fail .Cuda(move e) }
+    let proj_o = try { pf_cuda.arena_alloc(mut work, nt * d_b)? } catch { e => fail .Cuda(move e) }
+    let mlp_h = try { pf_cuda.arena_alloc(mut work, nt * P3_MLP.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let max_k = if P3_MLP > m.proj_channels { P3_MLP } else { m.proj_channels }
+    let q_i8 = try { pf_cuda.arena_alloc(mut work, (if nt > nc { nt } else { nc }) * max_k.to_u64())? } catch { e => fail .Cuda(move e) }
+    let row_sc = try { pf_cuda.arena_alloc(mut work, (if nt > nc { nt } else { nc }) * 4u64)? } catch { e => fail .Cuda(move e) }
+
+    let t0 = try { pf_cuda.arena_alloc(mut work, d_b)? } catch { e => fail .Cuda(move e) }
+    let t1 = try { pf_cuda.arena_alloc(mut work, d_b)? } catch { e => fail .Cuda(move e) }
+    let t_mod = try { pf_cuda.arena_alloc(mut work, 6u64 * d_b)? } catch { e => fail .Cuda(move e) }
+    let b_mod = try { pf_cuda.arena_alloc(mut work, 6u64 * d_b)? } catch { e => fail .Cuda(move e) }
+
+    // 1. Input projection & shared timestep AdaLN modulation
+    try { pf_cuda.gemm_bf16_bias(x_in_bf16, m.input_w, m.input_b.ptr, 0u64, x, n_tok, P3_D, m.in_channels, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.gemm_bf16_bias(t_sincos_bf16, m.t_mlp0_w, m.t_mlp0_b.ptr, 0u64, t0, 1i32, P3_D, 256i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(t0, 0u64, t0, 1i32, P3_D, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_cuda.gemm_bf16_bias(t0, m.t_mlp2_w, m.t_mlp2_b.ptr, 0u64, t1, 1i32, P3_D, P3_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.silu_or_add_bcast_bf16(t1, 0u64, t0, 1i32, P3_D, true, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_cuda.gemm_bf16_bias(t0, m.adaln_w, m.adaln_b.ptr, 0u64, t_mod, 1i32, 6i32 * P3_D, P3_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+
+    let sh_msa = pf_cuda.GpuSlice { ptr: b_mod.ptr, bytes: d_b }
+    let sc_msa = pf_cuda.GpuSlice { ptr: b_mod.ptr + d_b, bytes: d_b }
+    let gt_msa = b_mod.ptr + 2u64 * d_b
+    let sh_mlp = pf_cuda.GpuSlice { ptr: b_mod.ptr + 3u64 * d_b, bytes: d_b }
+    let sc_mlp = pf_cuda.GpuSlice { ptr: b_mod.ptr + 4u64 * d_b, bytes: d_b }
+    let gt_mlp = b_mod.ptr + 5u64 * d_b
+
+    // 2. 30 Transformer Blocks (Self-Attn + ProjectCross-Attn + GELU(tanh) MLP)
+    for bi in 0u64..m.blocks.len() {
+        let blk = m.blocks[bi]
+        // b_mod = t_mod + blk.modulation
+        try { pf_kernels.silu_or_add_bcast_bf16(t_mod, blk.modulation.ptr, b_mod, 1i32, 6i32 * P3_D, false, false, stream)? } catch { e => fail .Kernel(move e) }
+
+        // (a) Self-Attention: AdaLN -> to_qkv -> MultiHeadRMSNorm + 3D RoPE -> WMMA FlashAttn2 -> to_out + gate_msa * res
+        try { pf_kernels.adaln_bf16(x, sc_msa, sh_msa, h_nrm, n_tok, P3_D, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        p3_run_linear(blk.self_qkv, h_nrm, qkv, 0u64, 0u64, n_tok, q_i8, row_sc, stream)?
+        try { pf_kernels.mh_qk_rmsnorm_rope_bf16(qkv.ptr, qkv.ptr + d_b, blk.self_q_norm.ptr, blk.self_k_norm.ptr, cos_3d.ptr, sin_3d.ptr, n_tok, n_tok, P3_HEADS, P3_HD, 3i32 * P3_D, 3i32 * P3_D, true, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.flash_sdpa_bf16_hd128(qkv.ptr, qkv.ptr + d_b, qkv.ptr + 2u64 * d_b, ao.ptr, 1i32, P3_HEADS, P3_HEADS, n_tok, n_tok, 3i32 * P3_D, 3i32 * P3_D, 3i32 * P3_D, P3_D, false, false, n_tok, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
+        p3_run_linear(blk.self_out, ao, x, x.ptr, gt_msa, n_tok, q_i8, row_sc, stream)?
+
+        // (b) ProjectCross-Attention: norm2(affine) -> cross_q/kv -> MultiHeadRMSNorm -> WMMA FlashAttn2 -> cross_out + proj_linear(proj) + res
+        try { pf_kernels.layernorm_bf16(x, blk.norm2_w.ptr, blk.norm2_b.ptr, h_nrm, n_tok, P3_D, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        let q_sl = pf_cuda.GpuSlice { ptr: qkv.ptr, bytes: nt * d_b }
+        p3_run_linear(blk.cross_q, h_nrm, q_sl, 0u64, 0u64, n_tok, q_i8, row_sc, stream)?
+        p3_run_linear(blk.cross_kv, global_ctx_bf16, kv_ctx, 0u64, 0u64, n_ctx, q_i8, row_sc, stream)?
+        try { pf_kernels.mh_qk_rmsnorm_rope_bf16(q_sl.ptr, kv_ctx.ptr, blk.cross_q_norm.ptr, blk.cross_k_norm.ptr, 0u64, 0u64, n_tok, n_ctx, P3_HEADS, P3_HD, P3_D, 2i32 * P3_D, false, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.flash_sdpa_bf16_hd128(q_sl.ptr, kv_ctx.ptr, kv_ctx.ptr + d_b, ao.ptr, 1i32, P3_HEADS, P3_HEADS, n_tok, n_ctx, P3_D, 2i32 * P3_D, 2i32 * P3_D, P3_D, false, false, n_ctx, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
+        p3_run_linear(blk.cross_out, ao, x, x.ptr, 0u64, n_tok, q_i8, row_sc, stream)?
+        p3_run_linear(blk.proj_lin, proj_feats_bf16, proj_o, x.ptr, 0u64, n_tok, q_i8, row_sc, stream)?
+        try { pf_cuda.copy_d2d_async(x.ptr, proj_o.ptr, nt * d_b)? } catch { e => fail .Cuda(move e) }
+
+        // (c) MLP: AdaLN -> mlp0 -> GELU(tanh) -> mlp2 + gate_mlp * res
+        try { pf_kernels.adaln_bf16(x, sc_mlp, sh_mlp, h_nrm, n_tok, P3_D, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        p3_run_linear(blk.mlp0, h_nrm, mlp_h, 0u64, 0u64, n_tok, q_i8, row_sc, stream)?
+        try { pf_kernels.gelu_bf16(mlp_h, mlp_h, nt * P3_MLP.to_u64(), stream)? } catch { e => fail .Kernel(move e) }
+        p3_run_linear(blk.mlp2, mlp_h, x, x.ptr, gt_mlp, n_tok, q_i8, row_sc, stream)?
+    }
+
+    // 3. Final non-affine LayerNorm + out_layer -> out_vel_bf16
+    try { pf_kernels.layernorm_bf16(x, 0u64, 0u64, h_nrm, n_tok, P3_D, P3_EPS, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_cuda.gemm_bf16_bias(h_nrm, m.out_w, m.out_b.ptr, 0u64, out_vel_bf16, n_tok, m.in_channels, P3_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+}

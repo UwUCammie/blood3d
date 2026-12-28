@@ -1,0 +1,56 @@
+/// 100% Pure-Blood + AMD RDNA 3 (gfx1100 Wave32 HIP) Pixal3D Multi-View 1024^3 3D Geometry Engine!
+/// Replaces PyTorch/ComfyUI completely for:
+///   1. Pixal3D Multi-View INT8 ConvRot-256 (`structure_model`, `img2shape_512`, `img2shape`)
+///   2. Trellis2 Dense Structure Decoder (16^3 -> 64^3) & Sparse 3D SubMConv Shape Decoder (64^3 -> 1024^3)
+///   3. Exact Flexible Dual-Grid Mesh Extraction (`flexible_dual_grid_to_mesh`) -> Watertight Mesh!
+namespace blood_pixal3d
+
+@derive(Eq, Show)
+pub enum Pixal3DError {
+    Io(str),
+    Safetensors(pf_safetensors.SafetensorsError),
+    Cuda(pf_cuda.CudaError),
+    Kernel(pf_kernels.KernelError),
+    Vision(blood_vision.VisionError),
+    MissingWeight(str),
+    InvalidConfig(str),
+}
+
+pub struct RawMesh3D {
+    pub verts: Vec<f32>,   // [V * 3] Y-up world coordinates
+    pub faces: Vec<i32>,   // [F * 3] triangle vertex indices
+}
+
+/// Exact Trellis2ShapeSLAT per-channel denormalization mean (32 ch) from `comfy/latent_formats.py`.
+pub fn shape_slat_mean() -> Vec<f32> {
+    [
+        0.781296f32, 0.018091f32, -0.495192f32, -0.558457f32, 1.060530f32, 0.093252f32, 1.518149f32, -0.933218f32,
+        -0.732996f32, 2.604095f32, -0.118341f32, -2.143904f32, 0.495076f32, -2.179512f32, -2.130751f32, -0.996944f32,
+        0.261421f32, -2.217463f32, 1.260067f32, -0.150213f32, 3.790713f32, 1.481266f32, -1.046058f32, -1.523667f32,
+        -0.059621f32, 2.220780f32, 1.621212f32, 0.877230f32, 0.567247f32, -3.175944f32, -3.186688f32, 1.578665f32,
+    ]
+}
+
+/// Exact Trellis2ShapeSLAT per-channel denormalization std (32 ch) from `comfy/latent_formats.py`.
+pub fn shape_slat_std() -> Vec<f32> {
+    [
+        5.972266f32, 4.706852f32, 5.445010f32, 5.209927f32, 5.320220f32, 4.547237f32, 5.020802f32, 5.444004f32,
+        5.226681f32, 5.683095f32, 4.831436f32, 5.286469f32, 5.652043f32, 5.367606f32, 5.525084f32, 4.730578f32,
+        4.805265f32, 5.124013f32, 5.530808f32, 5.619001f32, 5.103930f32, 5.417670f32, 5.269677f32, 5.547194f32,
+        5.634698f32, 5.235274f32, 6.110351f32, 5.511298f32, 6.237273f32, 4.879207f32, 5.347008f32, 5.405691f32,
+    ]
+}
+
+priv fn p3_empty() -> pf_cuda.GpuSlice { pf_cuda.GpuSlice { ptr: 0u64, bytes: 0u64 } }
+
+priv fn p3_upload_f32(dst: pf_cuda.GpuSlice, vals: [f32]) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(std.f32.to_bits(vals[i])) }
+    try { pf_cuda.copy_h2d_bytes(dst, b.view_of())? } catch { e => fail .Cuda(move e) }
+}
+
+priv fn p3_upload_i32(dst: pf_cuda.GpuSlice, vals: [i32]) needs { pf_cuda.CudaApi } fails { Pixal3DError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(vals[i].to_u32()) }
+    try { pf_cuda.copy_h2d_bytes(dst, b.view_of())? } catch { e => fail .Cuda(move e) }
+}

@@ -1,0 +1,620 @@
+namespace blood3d_core
+
+// Native Blood ComfyUI + Qwen4 + Systemd Orchestrator Client.
+// Replaces Rust comfyui-core/src/client.rs AND Python server.py's ComfyUI job execution loop.
+
+@derive(std.Show)
+pub struct ClientErr {
+    pub message: str
+}
+
+fn c_err(m: str) -> ClientErr { ClientErr { message: m.clone() } }
+
+pub fn slugify(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    let prev_us = true
+    for i in 0..b.len() {
+        if out.len() >= 36u64 { break }
+        let c = b[i]
+        let is_alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if is_alnum {
+            let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+            out.push_byte(lc)
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte(95u8) // '_'
+            prev_us = true
+        }
+    }
+    let s = try { out.to_str()? } catch { _ => "asset" }
+    if s.is_empty() { "asset" } else { move s }
+}
+
+pub fn run_systemctl(action: str, unit: str) -> (i32, str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["--user", action.clone(), unit.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 30_000_000_000u64,
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    match move res {
+        .Ok(o) => {
+            let out_s = std.text.from_utf8_lossy(o.stdout)
+            let err_s = std.text.from_utf8_lossy(o.stderr)
+            let combined = if out_s.is_empty() { move err_s } else { move out_s }
+            let code = match o.status {
+                std.sys.Exit.Code { code } => code.to_i32()
+                _ => -1
+            }
+            (code, move combined)
+        }
+        .Err(_) => (-1, "systemctl failed")
+    }
+}
+
+pub fn http_get_text(url: str, timeout_ms: u64) -> str needs { http.Client } fails { ClientErr } {
+    let t = http.ClientTimeout { connect_ms: 4_000u64, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    let req = http.ClientRequest.get(url).with_timeout(t)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail c_err("GET ${url} failed") }
+    if resp.status >= 400u16 {
+        fail c_err("GET ${url} HTTP ${resp.status}")
+    }
+    std.text.from_utf8_lossy(resp.body)
+}
+
+pub fn http_post_json(url: str, body_json: str, timeout_ms: u64) -> str needs { http.Client } fails { ClientErr } {
+    let t = http.ClientTimeout { connect_ms: 5_000u64, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    let req = http.ClientRequest.post(url).with_json_body(body_json).with_timeout(t)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail c_err("POST ${url} failed") }
+    if resp.status >= 400u16 {
+        let detail = std.text.from_utf8_lossy(resp.body)
+        fail c_err("POST ${url} HTTP ${resp.status}: ${detail}")
+    }
+    std.text.from_utf8_lossy(resp.body)
+}
+
+pub fn comfy_free_vram(cfg: StudioConfig) -> bool needs { http.Client } {
+    let res = try http_post_json("${cfg.comfy_url}/free", r#"{"unload_models":true,"free_memory":true}"#, 15_000u64)
+    res.is_ok()
+}
+
+pub fn comfy_is_online(cfg: StudioConfig) -> bool needs { http.Client } {
+    let res = try http_get_text("${cfg.comfy_url}/system_stats", 2_500u64)
+    res.is_ok()
+}
+
+pub fn ensure_comfyui_ready(cfg: StudioConfig) -> () needs { http.Client, std.sys.Process, std.sys.Clock } fails { ClientErr } {
+    if comfy_is_online(cfg) { return }
+    let _ = run_systemctl("start", "comfyui.service")
+    for _ in 0..180u64 {
+        if comfy_is_online(cfg) { return }
+        std.sys.Clock.sleep(std.time.millis(500i64))
+    }
+    fail c_err("ComfyUI did not become ready within 90s")
+}
+
+/// Upload raw PNG/JPEG bytes to ComfyUI /upload/image via multipart/form-data.
+pub fn comfy_upload_image_bytes(cfg: StudioConfig, filename: str, bytes: [u8]) -> str needs { http.Client } fails { ClientErr } {
+    let boundary = "----Blood3DStudioBoundary9a8b7c6d"
+    let ctype = if filename.ends_with(".jpg") || filename.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if filename.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+    let body = std.bytes.Bytes.with_capacity(bytes.len() + 512u64)
+    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n")
+    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"${filename}\"\r\nContent-Type: ${ctype}\r\n\r\n")
+    body.push_bytes(bytes)
+    body.push_str("\r\n--${boundary}--\r\n")
+
+    let t = http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 30_000u64, total_ms: 60_000u64, idle_ms: 30_000u64 }
+    let r0 = http.ClientRequest.post("${cfg.comfy_url}/upload/image")
+    let r1 = try {
+        r0.with_header("Content-Type", "multipart/form-data; boundary=${boundary}")?
+    } catch {
+        _ => fail c_err("invalid multipart content-type header")
+    }
+    let req = r1.with_bytes_body(std.bytes.Bytes.into_vec(move body)).with_timeout(t)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail c_err("POST /upload/image failed") }
+    if resp.status >= 400u16 {
+        fail c_err("POST /upload/image HTTP ${resp.status}")
+    }
+    let v = try { std.json.decode_bytes<std.json.Value>(resp.body)? } catch { _ => fail c_err("decode /upload/image json") }
+    if v.get_view("name") is .Some(nv) {
+        if nv.as_str() is .Some(name) {
+            return move name
+        }
+    }
+    filename.clone()
+}
+
+pub fn comfy_submit_prompt(cfg: StudioConfig, workflow_json: str, client_id: str) -> str needs { http.Client } fails { ClientErr } {
+    let payload = "{\"prompt\":${workflow_json},\"client_id\":${std.json.encode(client_id)}}"
+    let txt = http_post_json("${cfg.comfy_url}/prompt", payload, 30_000u64)?
+    let v = try { std.json.decode<std.json.Value>(txt)? } catch { _ => fail c_err("decode /prompt response") }
+    if v.get_view("prompt_id") is .Some(pv) {
+        if pv.as_str() is .Some(pid) {
+            return move pid
+        }
+    }
+    fail c_err("missing prompt_id in ComfyUI response: ${txt}")
+}
+
+/// Poll ComfyUI /history/{prompt_id} until completion or timeout_s. Returns the prompt history JSON Value.
+pub fn comfy_wait_history(cfg: StudioConfig, prompt_id: str, timeout_s: u64) -> std.json.Value needs { http.Client, std.sys.Clock } fails { ClientErr } {
+    let ticks = timeout_s * 2u64
+    for _ in 0..ticks {
+        let txt_res = try http_get_text("${cfg.comfy_url}/history/${prompt_id}", 10_000u64)
+        if txt_res is .Ok(txt) {
+            if (try std.json.decode<std.json.Value>(txt)) is .Ok(root) {
+                if root.get_view(prompt_id) is .Some(entry_v) {
+                    let entry = entry_v.to_owned()
+                    let completed = false
+                    let is_err = false
+                    if entry.get_view("status") is .Some(st) {
+                        if st.get_view("completed") is .Some(cv) {
+                            completed = cv.as_bool() ?? false
+                        }
+                        if st.get_view("status_str") is .Some(sv) {
+                            let sstr = sv.as_str() ?? ""
+                            if sstr == "error" { is_err = true }
+                            if sstr == "success" { completed = true }
+                        }
+                    }
+                    if is_err {
+                        fail c_err("ComfyUI workflow ${prompt_id} failed")
+                    }
+                    if completed || entry.get_view("outputs").is_some() {
+                        return move entry
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500i64))
+    }
+    fail c_err("ComfyUI workflow ${prompt_id} timed out after ${timeout_s}s")
+}
+
+/// Run a single-image ComfyUI workflow (e.g. Stage 0 Clean-3D) and return its absolute output PNG path.
+pub fn run_comfy_image_step(cfg: StudioConfig, workflow_json: str, timeout_s: u64) -> str needs { http.Client, std.sys.Clock } fails { ClientErr } {
+    let pid = comfy_submit_prompt(cfg, workflow_json, "blood3d-step")?
+    let entry = comfy_wait_history(cfg, pid, timeout_s)?
+    if entry.get_view("outputs") is .Some(outs) {
+        if outs is .Object { keys: _, values } {
+            for i in 0..values.len() {
+                if values[i].get_view("images") is .Some(imgs) {
+                    if imgs.at_view(0u64) is .Some(im0) {
+                        let fname = if im0.get_view("filename") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        let sub = if im0.get_view("subfolder") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        if !fname.is_empty() {
+                            if sub.is_empty() {
+                                return "${cfg.output_dir()}/${fname}"
+                            }
+                            return "${cfg.output_dir()}/${sub}/${fname}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail c_err("ComfyUI image step finished without producing an image")
+}
+
+/// Extract the saved .glb path from ComfyUI /history/{prompt_id} outputs (or prefix fallback).
+pub fn extract_glb_from_history(cfg: StudioConfig, entry: std.json.Value) -> Option<str> {
+    if entry.get_view("outputs") is .Some(outs) {
+        if outs is .Object { keys: _, values } {
+            for i in 0..values.len() {
+                let keys_to_try: [str; 7] = ["3d", "meshes", "glb", "models", "files", "images", "result"]
+                for ki in 0..7u64 {
+                    if values[i].get_view(keys_to_try[ki]) is .Some(arr) {
+                        if arr is .List { items } {
+                            for j in 0..items.len() {
+                                let fname = if items[j].get_view("filename") is .Some(v) { v.as_str() ?? "" } else { "" }
+                                if fname.ends_with(".glb") {
+                                    let sub = if items[j].get_view("subfolder") is .Some(v) { v.as_str() ?? "" } else { "" }
+                                    if sub.is_empty() {
+                                        return .Some("${cfg.output_dir()}/${fname}")
+                                    }
+                                    return .Some("${cfg.output_dir()}/${sub}/${fname}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Pipeline3DResult {
+    pub ok: bool
+    pub job_id: str
+    pub mode: str
+    pub engine: str
+    pub quality: str
+    pub subject_kind: str
+    pub should_rig: bool
+    pub elapsed_s: f64
+    pub glb_path: str
+    pub stage0_front_path: Option<str> = .None
+    pub stage0_back_path: Option<str> = .None
+    pub stage0_left_path: Option<str> = .None
+    pub inferred_character: InferredCharacterSpec
+    pub mesh_stats: blood3d_rocm.GlbStats
+    pub auto_framing: SubjectAnalysis
+    pub error: Option<str> = .None
+}
+
+/// End-to-End Pure Blood 3D Generation Pipeline:
+///   1. Auto-detect single photo vs turnaround sheet vs multiple reference photos
+///   2. Run Blood ONNX YOLO classification (0 MB VRAM, zero Python)
+///   3. If character & Qwen4-VL available -> infer full 360-degree anatomy & un-cropped details
+///   4. Stop Qwen4 cleanly -> ensure ComfyUI ready -> flush VRAM
+///   5. Stage 0A (Front T-Pose) + Stage 0B (Inferred/Ref Back T-Pose) + Stage 0C (Inferred/Ref Side T-Pose + mirror)
+///   6. Run Pixal3D Multi-View (4-view!) + Blood-ROCm UltraTex 4K PBR (4-view extra_views + Pass-2 HD Face!)
+///   7. Patch GLB PBR factors + Blood zero-copy GLB stats + flush VRAM & trim heap!
+pub fn execute_3d_pipeline(
+    cfg: StudioConfig,
+    req: Gen3DRequest,
+) -> Pipeline3DResult needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    http.Client, OnnxBridge, blood3d_rocm.HipKernels, blood3d_rocm.SysBridge
+} fails { ClientErr } {
+    let t0_ns = std.sys.Clock.now()
+    let seed = resolve_seed(req.seed, t0_ns)
+    let job_id = "b3d_${seed % 100000000u64}"
+    let preset = quality_preset_by_id(req.quality)
+
+    // Collect all provided reference image byte buffers
+    let ref_bytes_list: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let primary_path = ""
+    if req.image_path is .Some(p) {
+        if !p.trim().is_empty() {
+            primary_path = p.clone()
+            let raw = try { std.sys.Fs.read(p)? } catch { _ => fail c_err("Cannot read image_path: ${p}") }
+            ref_bytes_list.push(move raw)
+        }
+    }
+    for i in 0..req.reference_paths.len() {
+        let rp = req.reference_paths[i]
+        if rp == primary_path || rp.trim().is_empty() { continue }
+        let raw = try { std.sys.Fs.read(rp)? } catch { _ => continue }
+        ref_bytes_list.push(move raw)
+    }
+
+    // Resolve mode: auto -> text23d | img23d | multiview
+    let mode = req.mode.trim()
+    let is_sheet = false
+    let sheet_path = ""
+    if req.sheet_path is .Some(sp) {
+        if !sp.trim().is_empty() {
+            is_sheet = true
+            sheet_path = sp.clone()
+            mode = "multiview"
+        }
+    }
+    if mode == "auto" || mode.is_empty() {
+        if req.views.is_some() || is_sheet {
+            mode = "multiview"
+        } else if !ref_bytes_list.is_empty() {
+            let det = try { detect_sheet_panels(ref_bytes_list[0])? } catch { _ => SheetDetection { is_sheet: false, spans_start: [], spans_end: [], y_end: 0u64 } }
+            if det.is_sheet {
+                is_sheet = true
+                sheet_path = primary_path.clone()
+                mode = "multiview"
+            } else {
+                mode = "img23d"
+            }
+        } else {
+            mode = "text23d"
+        }
+    }
+
+    // Analyze primary input image with native Blood ONNX YOLO (0 MB VRAM)
+    let pre_analysis = if !ref_bytes_list.is_empty() {
+        try {
+            analyze_subject_for_3d(ref_bytes_list[0], cfg.onnx_models_dir)?
+        } catch {
+            _ => SubjectAnalysis {}
+        }
+    } else {
+        SubjectAnalysis { subject_kind: "prop", enable_hd_face: false, should_run_stage0: false }
+    }
+
+    let do_clean_3d = (req.clean_3d_preprocess ?? preset.clean_3d_preprocess) && (mode == "img23d" || mode == "multiview")
+    if do_clean_3d && !pre_analysis.should_run_stage0 && mode == "img23d" {
+        do_clean_3d = false
+    }
+    let want_infer_mv = (req.infer_multiview ?? preset.infer_multiview)
+        && do_clean_3d
+        && pre_analysis.subject_kind != "prop"
+        && mode == "img23d"
+
+    // Step 1: Visual character detail inference via local Qwen4-VL BEFORE stopping Qwen4!
+    let inferred = InferredCharacterSpec {}
+    if do_clean_3d && pre_analysis.subject_kind != "prop" && !ref_bytes_list.is_empty() {
+        std.sys.Stdio.eprintln("[blood3d:${job_id}] Running Qwen4-VL visual character analysis (${ref_bytes_list.len()} ref image(s))...")
+        let copy_refs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(ref_bytes_list.len())
+        for i in 0..ref_bytes_list.len() { copy_refs.push(ref_bytes_list[i].clone()) }
+        let style_hint = if !req.style.trim().is_empty() {
+            "TARGET STYLE OVERRIDE: ${req.style}. ${req.prompt}"
+        } else {
+            req.prompt.clone()
+        }
+        inferred = infer_character_details_vlm(cfg, copy_refs, style_hint)
+        if inferred.inferred {
+            std.sys.Stdio.eprintln("[blood3d:${job_id}] Inferred character: ${inferred.subject_summary}")
+        } else {
+            std.sys.Stdio.eprintln("[blood3d:${job_id}] Qwen4-VL offline/skipped; using universal species-faithful T-pose prompts")
+        }
+    }
+
+    // Step 2: Free RX 7900 XT VRAM (stop Qwen4 if needed, start ComfyUI, flush stale models)
+    if req.auto_manage_vram {
+        let gpu = blood3d_rocm.read_amd_gpu_telemetry()
+        let qwen_vram = gpu.service_vram_mb.lookup("qwen") ?? 0.0
+        if qwen_vram > 300.0 || gpu.free_vram_mb < 11000u64 {
+            std.sys.Stdio.eprintln("[blood3d:${job_id}] Pausing Qwen4 to give ComfyUI full RX 7900 XT VRAM...")
+            let _ = run_systemctl("stop", "localamd-llm.service")
+            std.sys.Clock.sleep(std.time.millis(1000i64))
+        }
+    }
+    ensure_comfyui_ready(cfg)?
+    let _ = comfy_free_vram(cfg)
+
+    // Step 3: Upload input image(s) / split turnaround sheet
+    let uploaded_refs: Vec<str> = Vec.new<str>()
+    let view_names: Map<str, str> = Map.new<str, str>()
+    let mirrored_side = false
+
+    if mode == "multiview" {
+        if is_sheet && !sheet_path.is_empty() {
+            let raw_sh = try { std.sys.Fs.read(sheet_path)? } catch { _ => fail c_err("read sheet failed") }
+            let crops = try { split_character_sheet(raw_sh, req.sheet_order.clone())? } catch { e => fail c_err(e.message) }
+            if req.mirror_missing_side {
+                if crops.contains("left") && !crops.contains("right") {
+                    if crops.lookup("left") is .Some(lb) {
+                        if (try flip_horizontal_png(lb)) is .Ok(rb) {
+                            crops.insert("right", move rb)
+                            mirrored_side = true
+                        }
+                    }
+                } else if crops.contains("right") && !crops.contains("left") {
+                    if crops.lookup("right") is .Some(rb) {
+                        if (try flip_horizontal_png(rb)) is .Ok(lb) {
+                            crops.insert("left", move lb)
+                            mirrored_side = true
+                        }
+                    }
+                }
+            }
+            let vkeys: [str; 4] = ["front", "left", "back", "right"]
+            for ki in 0..4u64 {
+                let vk = vkeys[ki]
+                if crops.lookup(vk) is .Some(vb) {
+                    let up = comfy_upload_image_bytes(cfg, "${job_id}_sheet_${vk}.png", vb)?
+                    view_names.insert(vk.clone(), move up)
+                }
+            }
+        } else if req.views is .Some(vmap) {
+            let vkeys: [str; 4] = ["front", "left", "back", "right"]
+            for ki in 0..4u64 {
+                let vk = vkeys[ki]
+                if vmap.get_view(vk) is .Some(vp) {
+                    let raw = try { std.sys.Fs.read(vp)? } catch { _ => fail c_err("read view ${vk} failed") }
+                    let up = comfy_upload_image_bytes(cfg, "${job_id}_${vk}.png", raw)?
+                    view_names.insert(vk.clone(), move up)
+                }
+            }
+        }
+    } else if !ref_bytes_list.is_empty() {
+        for i in 0..ref_bytes_list.len() {
+            let up = comfy_upload_image_bytes(cfg, "${job_id}_ref${i}.png", ref_bytes_list[i])?
+            uploaded_refs.push(move up)
+        }
+    }
+
+    // Step 4: Stage 0 Clean-3D & Automatic 4-View T-Pose Turnaround Synthesis!
+    let s0_front_path: Option<str> = .None
+    let s0_back_path: Option<str> = .None
+    let s0_left_path: Option<str> = .None
+    let final_analysis = pre_analysis.clone()
+    let clean_front_name = ""
+    let effective_mode = mode.clone()
+
+    if do_clean_3d {
+        let s0_w = pre_analysis.stage0_width
+        let s0_h = pre_analysis.stage0_height
+        let rp = req.rig_pose
+        if pre_analysis.subject_kind != "prop" && (rp == "t_pose" || rp == "a_pose") {
+            if rp == "t_pose" { s0_w = 960u64; s0_h = 960u64 } else { s0_w = 832u64; s0_h = 1024u64 }
+        }
+
+        // Stage 0A: Clean Front 3D Studio Render (conditions on ALL reference photos!)
+        let front_inputs: Vec<str> = Vec.new<str>()
+        if mode == "multiview" {
+            if view_names.lookup("front") is .Some(fnm) { front_inputs.push(move fnm) }
+        } else {
+            for i in 0..std.num.min(uploaded_refs.len(), 3u64) {
+                front_inputs.push(uploaded_refs[i].clone())
+            }
+        }
+        if !front_inputs.is_empty() {
+            std.sys.Stdio.eprintln("[blood3d:${job_id}] Stage 0A: Synthesizing clean Front 3D studio render (${s0_w}x${s0_h}, ${rp})...")
+            let p_front = stage0_prompt_front(pre_analysis.subject_kind, rp, inferred, req.style, req.prompt)
+            let wf_front = build_stage0_workflow_json(
+                cfg.embeddings_dir(), front_inputs.clone(), p_front, s0_w, s0_h, 20u64, 4.5, seed, "stage0/${job_id}_front"
+            )
+            let front_disk = run_comfy_image_step(cfg, wf_front, 300u64)?
+            let front_png = try { std.sys.Fs.read(front_disk)? } catch { _ => fail c_err("read Stage 0A front failed") }
+            clean_front_name = comfy_upload_image_bytes(cfg, "s0_${job_id}_front.png", front_png)?
+            s0_front_path = .Some(front_disk.clone())
+            view_names.insert("front", clean_front_name.clone())
+
+            // Re-run Blood ONNX YOLO on the cleaned Front 3D render for pinpoint Pass-2 HD Face framing!
+            final_analysis = try {
+                analyze_subject_for_3d(front_png, cfg.onnx_models_dir)?
+            } catch {
+                _ => pre_analysis.clone()
+            }
+
+            // Stage 0B & 0C: Full 360-degree Back & Side Turnaround Synthesis (for BOTH multiview AND single-photo characters!)
+            if mode == "multiview" || want_infer_mv {
+                effective_mode = "multiview"
+
+                // Stage 0B: Back T-Pose View
+                let has_explicit_back = view_names.contains("back")
+                let back_refs: Vec<str> = Vec.new<str>()
+                if has_explicit_back {
+                    if view_names.lookup("back") is .Some(bn) { back_refs.push(move bn) }
+                    back_refs.push(clean_front_name.clone())
+                } else {
+                    back_refs.push(clean_front_name.clone())
+                    if !front_inputs.is_empty() { back_refs.push(front_inputs[0].clone()) }
+                }
+                std.sys.Stdio.eprintln("[blood3d:${job_id}] Stage 0B: Synthesizing consistent 3D Back T-pose view...")
+                let p_back = stage0_prompt_inferred_back(rp, inferred, has_explicit_back, req.style, req.prompt)
+                let wf_back = build_stage0_workflow_json(
+                    cfg.embeddings_dir(), back_refs, p_back, s0_w, s0_h, 18u64, 4.5, seed + 101u64, "stage0/${job_id}_back"
+                )
+                let back_disk = run_comfy_image_step(cfg, wf_back, 300u64)?
+                let back_png = try { std.sys.Fs.read(back_disk)? } catch { _ => fail c_err("read Stage 0B back failed") }
+                let clean_back_name = comfy_upload_image_bytes(cfg, "s0_${job_id}_back.png", back_png)?
+                view_names.insert("back", move clean_back_name)
+                s0_back_path = .Some(move back_disk)
+
+                // Stage 0C: Left Side Profile T-Pose View (+ horizontal mirror for Right!)
+                let has_explicit_left = view_names.contains("left")
+                let left_refs: Vec<str> = Vec.new<str>()
+                if has_explicit_left {
+                    if view_names.lookup("left") is .Some(ln) { left_refs.push(move ln) }
+                    left_refs.push(clean_front_name.clone())
+                } else {
+                    left_refs.push(clean_front_name.clone())
+                    if !front_inputs.is_empty() { left_refs.push(front_inputs[0].clone()) }
+                }
+                std.sys.Stdio.eprintln("[blood3d:${job_id}] Stage 0C: Synthesizing consistent 3D Left & Right Side T-pose views...")
+                let p_side = stage0_prompt_inferred_side(rp, inferred, has_explicit_left, req.style, req.prompt)
+                let wf_left = build_stage0_workflow_json(
+                    cfg.embeddings_dir(), left_refs, p_side, s0_w, s0_h, 18u64, 4.5, seed + 202u64, "stage0/${job_id}_left"
+                )
+                let left_disk = run_comfy_image_step(cfg, wf_left, 300u64)?
+                let left_png = try { std.sys.Fs.read(left_disk)? } catch { _ => fail c_err("read Stage 0C left failed") }
+                let clean_left_name = comfy_upload_image_bytes(cfg, "s0_${job_id}_left.png", left_png)?
+                view_names.insert("left", move clean_left_name)
+                s0_left_path = .Some(move left_disk)
+
+                if !view_names.contains("right") || mirrored_side || want_infer_mv {
+                    let right_png = try { flip_horizontal_png(left_png)? } catch { _ => left_png.clone() }
+                    let clean_right_name = comfy_upload_image_bytes(cfg, "s0_${job_id}_right.png", right_png)?
+                    view_names.insert("right", move clean_right_name)
+                }
+            }
+
+            // Flush Stage 0 FLUX.2-Klein 9B before loading Pixal3D Multi-View!
+            let _ = comfy_free_vram(cfg)
+        }
+    }
+
+    // Step 5: Adaptive Pass-2 HD Face Zoom crop + cosine-feathered oval mask (pure Blood!)
+    let use_hd_face = preset.ultratex_hd_face && final_analysis.enable_hd_face
+    let head_crop_name: Option<str> = .None
+    let face_mask_name: Option<str> = .None
+    if use_hd_face {
+        let face_src_bytes: Option<Vec<u8>> = if s0_front_path is .Some(fp) {
+            try std.sys.Fs.read(fp)
+        } else if !ref_bytes_list.is_empty() {
+            .Some(ref_bytes_list[0].clone())
+        } else {
+            .None
+        }
+        if face_src_bytes is .Some(fb) {
+            if (try make_adaptive_hd_face_assets(fb, final_analysis)) is .Ok((hc_png, fm_png)) {
+                head_crop_name = .Some(comfy_upload_image_bytes(cfg, "hdhead_${job_id}.png", hc_png)?)
+                face_mask_name = .Some(comfy_upload_image_bytes(cfg, "hdmask_${job_id}.png", fm_png)?)
+            } else {
+                use_hd_face = false
+            }
+        } else {
+            use_hd_face = false
+        }
+    }
+
+    // Step 6: Build and run Pixal3D Multi-View + Blood-ROCm Accelerated UltraTex 4K PBR!
+    let slug = slugify(req.name ?? (if !req.prompt.is_empty() { req.prompt.clone() } else { "blood_asset" }))
+    let prefix = "3d/${slug}_${job_id}"
+    let b3d_params = Build3DParams {
+        mode: effective_mode.clone(),
+        prompt: req.prompt.clone(),
+        image_filename: if !clean_front_name.is_empty() { clean_front_name.clone() } else if !uploaded_refs.is_empty() { uploaded_refs[0].clone() } else { "" },
+        front_view: view_names.lookup("front"),
+        left_view: view_names.lookup("left"),
+        back_view: view_names.lookup("back"),
+        right_view: view_names.lookup("right"),
+        multiview_fov: req.multiview_fov,
+        engine: if effective_mode == "multiview" { "pixal3d_multiview" } else { req.engine.clone() },
+        precision: req.precision.clone(),
+        quality: req.quality.clone(),
+        target_tris: req.target_tris,
+        texture_size: req.texture_size,
+        texturer: req.texturer.clone(),
+        refine_geometry: req.refine_geometry,
+        ultratex_extra_views: true,
+        ultratex_front_ref: if !clean_front_name.is_empty() { .Some(clean_front_name.clone()) } else { .None },
+        ultratex_hd_face: use_hd_face,
+        ultratex_head_crop: move head_crop_name,
+        ultratex_face_mask: move face_mask_name,
+        ultratex_head_target_y: final_analysis.target_y,
+        ultratex_head_distance: final_analysis.distance,
+        seed,
+        filename_prefix: move prefix,
+        remove_bg: req.remove_bg,
+    }
+    let wf3d = build_3d_workflow_json(b3d_params)
+    std.sys.Stdio.eprintln("[blood3d:${job_id}] Stage 1-5: Running ${effective_mode} 3D reconstruction + Blood-ROCm 4K PBR...")
+    let pid = comfy_submit_prompt(cfg, wf3d, "blood3d-${job_id}")?
+    let hist = comfy_wait_history(cfg, pid, 1200u64)?
+    let .Some(glb_path) = extract_glb_from_history(cfg, hist) else {
+        fail c_err("3D pipeline completed without .glb output")
+    }
+
+    // Step 7: Blood zero-copy GLB PBR factor normalization + instant stats + VRAM flush!
+    let tex_is_ut = (req.texturer ?? preset.texturer) == "ultratex"
+    let _ = try blood3d_rocm.patch_glb_pbr_file(glb_path, tex_is_ut)
+    let stats = try { blood3d_rocm.inspect_glb_file(glb_path)? } catch { _ => blood3d_rocm.GlbStats {} }
+
+    let _ = comfy_free_vram(cfg)
+    let _ = blood3d_rocm.SysBridge.trim_heap()
+
+    let elapsed_s = ((std.sys.Clock.now() - t0_ns).to_f64() / 1.0e9)
+    let elapsed_r = std.f64.floor(elapsed_s * 10.0 + 0.5) / 10.0
+    let should_rig = final_analysis.subject_kind == "full_body" || final_analysis.subject_kind == "chibi"
+
+    Pipeline3DResult {
+        ok: true,
+        job_id: move job_id,
+        mode: effective_mode.clone(),
+        engine: if effective_mode == "multiview" { "pixal3d_multiview" } else { req.engine.clone() },
+        quality: req.quality.clone(),
+        subject_kind: final_analysis.subject_kind.clone(),
+        should_rig,
+        elapsed_s: elapsed_r,
+        glb_path: move glb_path,
+        stage0_front_path: move s0_front_path,
+        stage0_back_path: move s0_back_path,
+        stage0_left_path: move s0_left_path,
+        inferred_character: move inferred,
+        mesh_stats: move stats,
+        auto_framing: move final_analysis,
+        error: .None,
+    }
+}

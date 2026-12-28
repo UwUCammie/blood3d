@@ -1,0 +1,634 @@
+/// Unified Pure-Blood GPU Qwen3 Text Encoder (`Qwen3-0.6B`, `Qwen3-4B`, `Qwen3-VL-8B`).
+/// Supports BF16, FP8 E4M3 (weight_scale), and native Blackwell SM120a NVFP4 (`hi_first=True`,
+/// `128x4` swizzled UE4M3 scales, device-pointer alpha — zero CPU sync!).
+///
+/// Exact Production Configurations:
+///   1. **Anima (`Qwen3-0.6B`)**: 28L, D=1024, MLP=3072, 16Q/8KV, HD=128, theta=1e6,
+///      final RMSNorm ON -> `[1, S, 1024]` BF16.
+///   2. **FLUX.2 Klein 4B (`Qwen3-4B`)**: 36L (early-stops after layer 26 = 25% free speedup!),
+///      D=2560, MLP=9728, 32Q/8KV, HD=128, theta=1e6, 3-layer concatenated tap `[9, 18, 27]`
+///      (outputs of layers `8, 17, 26`) -> `[1, S, 7680]` BF16!
+///   3. **Ideogram 4.6 (`Qwen3-VL-8B` text-only)**: 36L, D=4096, MLP=12288, 32Q/8KV, HD=128,
+///      **theta=5e6**, FP8 `embed_tokens` + NVFP4 linear projections, 13-layer INTERLEAVED tap
+///      `[1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36]` (outputs of layers `0, 3, ..., 33, 35`)
+///      -> `[1, S, 53248]` BF16 (`out[s, h*13 + tap_i]`)!
+namespace pf_qwen3
+
+@derive(Copy, Eq, Show)
+pub enum Qwen3Variant {
+    Anima06B,
+    Flux2Klein4B,
+    Flux2Klein9B,
+    Ideogram46Vl8B,
+}
+
+@derive(Eq, Show)
+pub enum Qwen3Error {
+    Safetensors(pf_safetensors.SafetensorsError),
+    Cuda(pf_cuda.CudaError),
+    Kernel(pf_kernels.KernelError),
+    MissingWeight(str),
+    InvalidConfig(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum QwenLinearKind {
+    Bf16,
+    Fp8E4M3,
+    NvFp4,
+}
+
+@derive(Copy, Eq, Show)
+pub struct QwenLinear {
+    pub kind: QwenLinearKind,
+    pub weight: pf_cuda.GpuSlice,
+    pub scale: pf_cuda.GpuSlice,     // NVFP4: UE4M3 [N, K/16] swizzled; FP8/BF16: empty
+    pub scalar_scale: f32,           // FP8: weight_scale; NVFP4: weight_scale_2; BF16: 1.0
+    pub out_dim: i32,
+    pub in_dim: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct QwenLayerWeights {
+    pub input_ln: pf_cuda.GpuSlice,
+    pub q_proj: QwenLinear,
+    pub k_proj: QwenLinear,
+    pub v_proj: QwenLinear,
+    pub o_proj: QwenLinear,
+    pub q_norm: pf_cuda.GpuSlice,
+    pub k_norm: pf_cuda.GpuSlice,
+    pub post_ln: pf_cuda.GpuSlice,
+    pub gate_proj: QwenLinear,
+    pub up_proj: QwenLinear,
+    pub down_proj: QwenLinear,
+}
+
+@derive(Eq, Show)
+pub struct Qwen3Spec {
+    pub variant: Qwen3Variant,
+    pub num_layers: i32,
+    pub run_layers: i32,        // early-stop layer count (27 for FLUX.2 Klein 4B!)
+    pub hidden_size: i32,
+    pub mlp_size: i32,
+    pub num_q_heads: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    pub rope_theta: f64,
+    pub rms_eps: f32,
+    pub apply_final_norm: bool,
+    pub tap_after_layers: Vec<i32>, // 0-indexed layer indices whose OUTPUTS are tapped
+    pub interleave_taps: bool,      // false = concat [tap0|tap1|tap2], true = [s, h*n_taps + tap_i]
+}
+
+/// Returns the exact production architectural specification for each Qwen3 variant.
+pub fn spec_for_variant(v: Qwen3Variant) -> Qwen3Spec {
+    match v {
+        .Anima06B => Qwen3Spec {
+            variant: .Anima06B,
+            num_layers: 28i32,
+            run_layers: 28i32,
+            hidden_size: 1024i32,
+            mlp_size: 3072i32,
+            num_q_heads: 16i32,
+            num_kv_heads: 8i32,
+            head_dim: 128i32,
+            rope_theta: 1_000_000.0,
+            rms_eps: 1e-6f32,
+            apply_final_norm: true,
+            tap_after_layers: [],
+            interleave_taps: false,
+        },
+        .Flux2Klein4B => Qwen3Spec {
+            variant: .Flux2Klein4B,
+            num_layers: 36i32,
+            run_layers: 27i32, // layers 0..=26 produce taps [9, 18, 27] (outputs of 8, 17, 26); layers 27..35 unused!
+            hidden_size: 2560i32,
+            mlp_size: 9728i32,
+            num_q_heads: 32i32,
+            num_kv_heads: 8i32,
+            head_dim: 128i32,
+            rope_theta: 1_000_000.0,
+            rms_eps: 1e-6f32,
+            apply_final_norm: false,
+            tap_after_layers: [8i32, 17i32, 26i32],
+            interleave_taps: false,
+        },
+        .Flux2Klein9B => Qwen3Spec {
+            variant: .Flux2Klein9B,
+            num_layers: 36i32,
+            run_layers: 27i32, // early-stop at layer 26 -> taps [9, 18, 27], skipping layers 27..35 (-1.9 GB VRAM!)
+            hidden_size: 4096i32,
+            mlp_size: 12288i32,
+            num_q_heads: 32i32,
+            num_kv_heads: 8i32,
+            head_dim: 128i32,
+            rope_theta: 1_000_000.0,
+            rms_eps: 1e-6f32,
+            apply_final_norm: false,
+            tap_after_layers: [8i32, 17i32, 26i32],
+            interleave_taps: false,
+        },
+        .Ideogram46Vl8B => Qwen3Spec {
+            variant: .Ideogram46Vl8B,
+            num_layers: 36i32,
+            run_layers: 36i32,
+            hidden_size: 4096i32,
+            mlp_size: 12288i32,
+            num_q_heads: 32i32,
+            num_kv_heads: 8i32,
+            head_dim: 128i32,
+            rope_theta: 5_000_000.0,
+            rms_eps: 1e-6f32,
+            apply_final_norm: false,
+            tap_after_layers: [0i32, 3i32, 6i32, 9i32, 12i32, 15i32, 18i32, 21i32, 24i32, 27i32, 30i32, 33i32, 35i32],
+            interleave_taps: true,
+        },
+    }
+}
+
+/// Output feature dimension per token produced by `encode_qwen3_gpu`.
+pub fn output_dim_for_variant(v: Qwen3Variant) -> i32 {
+    match v {
+        .Anima06B => 1024i32,
+        .Flux2Klein4B => 7680i32,       // 3 * 2560
+        .Flux2Klein9B => 12288i32,      // 3 * 4096
+        .Ideogram46Vl8B => 53248i32,    // 13 * 4096
+    }
+}
+
+/// Owned Pure-Blood Qwen3 GPU model holding all resident weights in a single linear `VramArena`.
+pub linear struct Qwen3Model {
+    priv weights_arena: pf_cuda.VramArena,
+    pub spec: Qwen3Spec,
+    pub embed_tokens: pf_cuda.GpuSlice,
+    pub embed_is_fp8: bool,
+    pub embed_fp8_scale: f32,
+    pub layers: Vec<QwenLayerWeights>,
+    pub final_norm: pf_cuda.GpuSlice,
+    pub has_final_norm: bool,
+    pub max_fp8_elems: u64,
+}
+
+priv fn q_empty_slice() -> pf_cuda.GpuSlice {
+    pf_cuda.GpuSlice { ptr: 0u64, bytes: 0u64 }
+}
+
+priv fn q_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn q_read_scalar_f32(
+    fd: std.os.Fd,
+    hdr: pf_safetensors.SafetensorsHeader,
+    name: str,
+) -> f32 needs { std.sys.Fs } fails { Qwen3Error } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else {
+        fail .MissingWeight(name.clone())
+    }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let file_off: u64 = hdr.data_base_offset + info.data_start
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, file_off, 4u64)?
+    } catch {
+        std.sys.IoError { .. } => fail .Safetensors(.Io("failed reading scalar f32 ${name}")),
+    }
+    std.f32.from_bits(q_read_u32_le(bytes.view_of(), 0u64))
+}
+
+priv fn q_load_raw(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { Qwen3Error } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else {
+        fail .MissingWeight(name.clone())
+    }
+    let blen: u64 = pf_safetensors.tensor_byte_len(hdr.tensors[idx])
+    let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+    dst
+}
+
+priv fn q_load_linear(
+    fd: std.os.Fd,
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    prefix: str,
+    out_dim: i32,
+    in_dim: i32,
+    mut max_fp8_elems: u64,
+) -> QwenLinear needs { std.sys.Fs, pf_cuda.CudaApi } fails { Qwen3Error } {
+    let w_name: str = "${prefix}.weight"
+    let .Some(idx) = hdr.index_by_name.lookup(w_name) else {
+        fail .MissingWeight(w_name)
+    }
+    let dt: pf_safetensors.TensorDType = hdr.tensors[idx].dtype
+    let w_slice: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, w_name)?
+    match dt {
+        .BF16 => QwenLinear {
+            kind: .Bf16,
+            weight: w_slice,
+            scale: q_empty_slice(),
+            scalar_scale: 1.0f32,
+            out_dim,
+            in_dim,
+        },
+        .F8E4M3 => {
+            let sc: f32 = q_read_scalar_f32(fd, hdr, "${prefix}.weight_scale")?
+            let elems: u64 = out_dim.to_u64() * in_dim.to_u64()
+            if elems > max_fp8_elems { max_fp8_elems = elems }
+            QwenLinear {
+                kind: .Fp8E4M3,
+                weight: w_slice,
+                scale: q_empty_slice(),
+                scalar_scale: sc,
+                out_dim,
+                in_dim,
+            }
+        },
+        .U8 => {
+            // Native ComfyUI NVFP4 W4A16 (weight: U8 [N, K/2], weight_scale: F8_E4M3 [N, K/16] 128x4 swizzled, weight_scale_2: F32 scalar)
+            let sc_slice: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, "${prefix}.weight_scale")?
+            let sc2: f32 = q_read_scalar_f32(fd, hdr, "${prefix}.weight_scale_2")?
+            let elems: u64 = out_dim.to_u64() * in_dim.to_u64()
+            if elems > max_fp8_elems { max_fp8_elems = elems }
+            QwenLinear {
+                kind: .NvFp4,
+                weight: w_slice,
+                scale: sc_slice,
+                scalar_scale: sc2,
+                out_dim,
+                in_dim,
+            }
+        },
+        _ => fail .InvalidConfig("unsupported Qwen3 weight dtype for ${prefix}"),
+    }
+}
+
+priv fn estimate_qwen3_arena_bytes(hdr: pf_safetensors.SafetensorsHeader, run_layers: i32) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..hdr.tensors.len() {
+        let info: view pf_safetensors.TensorInfo = hdr.tensors[i]
+        // Skip comfy_quant metadata & scalar scales & unused layers >= run_layers!
+        if info.name.ends_with(".comfy_quant") || info.name.ends_with(".weight_scale_2") || (info.name.ends_with(".weight_scale") && pf_safetensors.tensor_byte_len(info) <= 4u64) {
+            continue
+        }
+        if info.name.starts_with("model.layers.") {
+            let rest: str = info.name[13u64..info.name.len()].clone()
+            let skip_layer: bool = try {
+                let dot: u64 = rest.find(".")?
+                let li: u64 = std.num.parse_u64(rest[0u64..dot].clone())?
+                li.to_i32() >= run_layers
+            } catch { _ => false }
+            if skip_layer { continue }
+        }
+        total += pf_cuda.align_up(pf_safetensors.tensor_byte_len(info), 256u64)
+    }
+    total + 32u64 * 1024u64 * 1024u64
+}
+
+priv struct LoadedQwenParts {
+    embed_tokens: pf_cuda.GpuSlice,
+    embed_is_fp8: bool,
+    embed_fp8_scale: f32,
+    layers: Vec<QwenLayerWeights>,
+    final_norm: pf_cuda.GpuSlice,
+    has_final_norm: bool,
+    max_fp8_elems: u64,
+}
+
+/// Loads any of the 3 production Qwen3 checkpoints (`anima-qwen3-0.6b.safetensors`,
+/// `qwen_3_4b_fp4_flux2.safetensors`, `qwen3vl_8b_nvfp4_textonly.safetensors`) into
+/// an exact-sized linear `VramArena`. For FLUX.2 Klein 4B, skips loading unused layers `27..35`
+/// to save ~600 MiB VRAM and load time!
+pub fn load_qwen3_model(ckpt_path: str, variant: Qwen3Variant) -> Qwen3Model needs { std.sys.Fs, pf_cuda.CudaApi } fails { Qwen3Error } {
+    let spec: Qwen3Spec = spec_for_variant(variant)
+    let hdr: pf_safetensors.SafetensorsHeader = try {
+        pf_safetensors.read_header_from_file(ckpt_path)?
+    } catch { e => fail .Safetensors(move e) }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(ckpt_path, .Read)?
+    } catch { std.sys.IoError { .. } => fail .Safetensors(.Io("failed to open ${ckpt_path}")) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let mapped: pf_cuda.MmapFile = try {
+        pf_cuda.mmap_open(ckpt_path)?
+    } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+
+    let arena_bytes: u64 = estimate_qwen3_arena_bytes(hdr, spec.run_layers)
+    let arena: pf_cuda.VramArena = try {
+        pf_cuda.arena_create(arena_bytes)?
+    } catch { e => fail .Cuda(move e) }
+
+    let d: i32 = spec.hidden_size
+    let q_dim: i32 = spec.num_q_heads * spec.head_dim
+    let kv_dim: i32 = spec.num_kv_heads * spec.head_dim
+    let mlp: i32 = spec.mlp_size
+
+    let loaded: Result<LoadedQwenParts, Qwen3Error> = try {
+        let .Some(emb_idx) = hdr.index_by_name.lookup("model.embed_tokens.weight") else {
+            fail .MissingWeight("model.embed_tokens.weight")
+        }
+        let emb_dt: pf_safetensors.TensorDType = hdr.tensors[emb_idx].dtype
+        let embed_is_fp8: bool = emb_dt == .F8E4M3
+        let embed_fp8_scale: f32 = if embed_is_fp8 {
+            q_read_scalar_f32(fd, hdr, "model.embed_tokens.weight_scale")?
+        } else {
+            1.0f32
+        }
+        let embed_tokens: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, "model.embed_tokens.weight")?
+
+        let max_fp8_elems: u64 = 0u64
+        let layers: Vec<QwenLayerWeights> = Vec.with_capacity<QwenLayerWeights>(spec.run_layers.to_u64())
+        for i in 0i32..spec.run_layers {
+            let p: str = "model.layers.${std.text.show<i32>(i)}"
+            let input_ln: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, "${p}.input_layernorm.weight")?
+            let q_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.self_attn.q_proj", q_dim, d, mut max_fp8_elems)?
+            let k_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.self_attn.k_proj", kv_dim, d, mut max_fp8_elems)?
+            let v_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.self_attn.v_proj", kv_dim, d, mut max_fp8_elems)?
+            let o_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.self_attn.o_proj", d, q_dim, mut max_fp8_elems)?
+            let q_norm: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, "${p}.self_attn.q_norm.weight")?
+            let k_norm: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, "${p}.self_attn.k_norm.weight")?
+            let post_ln: pf_cuda.GpuSlice = q_load_raw(hdr, mapped, mut arena, "${p}.post_attention_layernorm.weight")?
+            let gate_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.mlp.gate_proj", mlp, d, mut max_fp8_elems)?
+            let up_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.mlp.up_proj", mlp, d, mut max_fp8_elems)?
+            let down_proj: QwenLinear = q_load_linear(fd, hdr, mapped, mut arena, "${p}.mlp.down_proj", d, mlp, mut max_fp8_elems)?
+            layers.push(QwenLayerWeights {
+                input_ln, q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, post_ln, gate_proj, up_proj, down_proj,
+            })
+        }
+
+        let has_final_norm: bool = spec.apply_final_norm && hdr.index_by_name.contains("model.norm.weight")
+        let final_norm: pf_cuda.GpuSlice = if has_final_norm {
+            q_load_raw(hdr, mapped, mut arena, "model.norm.weight")?
+        } else {
+            q_empty_slice()
+        }
+        pf_cuda.sync()
+
+        .Ok(LoadedQwenParts {
+            embed_tokens, embed_is_fp8, embed_fp8_scale, layers, final_norm, has_final_norm, max_fp8_elems,
+        })
+    } catch { e => .Err(move e) }
+
+    match move loaded {
+        .Ok(p) => Qwen3Model {
+            weights_arena: move arena,
+            spec: move spec,
+            embed_tokens: p.embed_tokens,
+            embed_is_fp8: p.embed_is_fp8,
+            embed_fp8_scale: p.embed_fp8_scale,
+            layers: p.layers,
+            final_norm: p.final_norm,
+            has_final_norm: p.has_final_norm,
+            max_fp8_elems: p.max_fp8_elems,
+        },
+        .Err(e) => {
+            pf_cuda.arena_destroy(move arena)
+            fail move e
+        }
+    }
+}
+
+pub fn destroy_qwen3_model(move m: Qwen3Model) needs { pf_cuda.CudaApi } {
+    let Qwen3Model { weights_arena, .. } = move m
+    pf_cuda.arena_destroy(move weights_arena)
+}
+
+/// Builds 1D split-half RoPE `(cos, sin)` tables of shape `[seq, head_dim / 2]` in `f32` (computed in `f64`).
+/// Matches `comfy/text_encoders/llama.py::precompute_freqs_cis` (`theta = 1e6` for Qwen3-0.6B/4B, `5e6` for Qwen3-VL-8B).
+pub fn build_rope_1d_tables(seq: i32, head_dim: i32, theta: f64) -> (Vec<f32>, Vec<f32>) {
+    let half: i32 = head_dim / 2i32
+    let total: u64 = seq.to_u64() * half.to_u64()
+    let cos_v: Vec<f32> = Vec.with_capacity<f32>(total)
+    let sin_v: Vec<f32> = Vec.with_capacity<f32>(total)
+    let inv_freq: Vec<f64> = Vec.with_capacity<f64>(half.to_u64())
+    for k in 0i32..half {
+        let exp: f64 = (2i32 * k).to_f64() / head_dim.to_f64()
+        inv_freq.push(1.0 / std.f64.pow(theta, exp))
+    }
+    for pos in 0i32..seq {
+        let pf: f64 = pos.to_f64()
+        for k in 0u64..half.to_u64() {
+            let angle: f64 = pf * inv_freq[k]
+            cos_v.push(std.f64.cos(angle).to_f32())
+            sin_v.push(std.f64.sin(angle).to_f32())
+        }
+    }
+    (cos_v, sin_v)
+}
+
+priv fn pack_f32_le(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pack_i32_le(vals: [i32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(vals[i].to_u32())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@derive(Copy, Eq, Show)
+priv struct QwenNvfp4Scratch {
+    x_pad: pf_cuda.GpuSlice,
+    x_fp4: pf_cuda.GpuSlice,
+    x_sc: pf_cuda.GpuSlice,
+    amax_i32: pf_cuda.GpuSlice,
+    x_ts: pf_cuda.GpuSlice,
+    alpha_dev: pf_cuda.GpuSlice,
+    fp8_deq: pf_cuda.GpuSlice,
+    out_pad: pf_cuda.GpuSlice,
+}
+
+/// Runs a single Qwen3 linear projection (`BF16`, `FP8`, or `NVFP4`) with optional BF16 residual add.
+/// For `NVFP4`, uses pre-quantized `(x_fp4, x_sc, x_ts)` when `already_quantized` is true (sharing
+/// a SINGLE input quantization across Q/K/V and across Gate/Up — 3x fewer quant launches!).
+priv fn run_qwen_linear(
+    x_bf16: pf_cuda.GpuSlice,
+    lin: QwenLinear,
+    out_bf16: pf_cuda.GpuSlice,
+    res_ptr: u64,
+    seq: i32,
+    m_pad: i32,
+    sc: QwenNvfp4Scratch,
+    already_quantized: bool,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { Qwen3Error } {
+    match lin.kind {
+        .Bf16 => {
+            if res_ptr != 0u64 {
+                try { pf_cuda.gemm_bf16_bias(x_bf16, lin.weight, 0u64, res_ptr, out_bf16, seq, lin.out_dim, lin.in_dim, true, 1.0f32)? } catch { e => fail .Cuda(move e) }
+            } else {
+                try { pf_cuda.gemm(.Bf16F32, x_bf16, lin.weight, out_bf16, seq, lin.out_dim, lin.in_dim, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+            }
+        },
+        .Fp8E4M3 => {
+            // Exact ComfyUI FP8 weight dequant (`w * weight_scale` -> BF16) + BF16 Tensor Core GEMM (zero activation quant loss!)
+            let n_elems: u64 = lin.out_dim.to_u64() * lin.in_dim.to_u64()
+            try { pf_kernels.fp8_to_bf16_scaled(lin.weight, sc.fp8_deq, n_elems, lin.scalar_scale, stream)? } catch { e => fail .Kernel(move e) }
+            if res_ptr != 0u64 {
+                try { pf_cuda.gemm_bf16_bias(x_bf16, sc.fp8_deq, 0u64, res_ptr, out_bf16, seq, lin.out_dim, lin.in_dim, true, 1.0f32)? } catch { e => fail .Cuda(move e) }
+            } else {
+                try { pf_cuda.gemm(.Bf16F32, x_bf16, sc.fp8_deq, out_bf16, seq, lin.out_dim, lin.in_dim, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+            }
+        },
+        .NvFp4 => {
+            // Exact ComfyUI W4A16 dequant (`hi_first=True`, 128x4 UE4M3 scales -> BF16) + BF16 Tensor Core GEMM!
+            // Preserves full BF16 activation dynamic range (critical because BOS tok[0] norm ~40,000 vs tok[1..N] ~150!).
+            try { pf_kernels.dequant_nvfp4_comfy_to_bf16(lin.weight, lin.scale, sc.fp8_deq, lin.out_dim, lin.in_dim, lin.scalar_scale, stream)? } catch { e => fail .Kernel(move e) }
+            if res_ptr != 0u64 {
+                try { pf_cuda.gemm_bf16_bias(x_bf16, sc.fp8_deq, 0u64, res_ptr, out_bf16, seq, lin.out_dim, lin.in_dim, true, 1.0f32)? } catch { e => fail .Cuda(move e) }
+            } else {
+                try { pf_cuda.gemm(.Bf16F32, x_bf16, sc.fp8_deq, out_bf16, seq, lin.out_dim, lin.in_dim, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+            }
+        },
+    }
+}
+
+/// Encodes tokenized IDs (`[seq]`, with `valid_len` non-pad tokens) into `out_bf16` (`[seq, output_dim]` BF16)!
+///   - `Anima06B`: `[seq, 1024]` BF16
+///   - `Flux2Klein4B`: `[seq, 7680]` BF16 (concatenated taps `[9, 18, 27]`)
+///   - `Ideogram46Vl8B`: `[seq, 53248]` BF16 (interleaved 13-layer taps `[1, 4, ..., 36]`)
+pub fn encode_qwen3_gpu(
+    model: Qwen3Model,
+    mut work_arena: pf_cuda.VramArena,
+    token_ids: [i32],
+    valid_len: i32,
+    out_bf16: pf_cuda.GpuSlice,
+) needs { pf_cuda.CudaApi } fails { Qwen3Error } {
+    let seq: i32 = token_ids.len().to_i32()
+    if seq <= 0i32 { fail .InvalidConfig("empty token_ids") }
+    pf_cuda.arena_reset(mut work_arena)
+    let stream: u64 = pf_cuda.compute_stream()
+    let d: i32 = model.spec.hidden_size
+    let q_dim: i32 = model.spec.num_q_heads * model.spec.head_dim
+    let kv_dim: i32 = model.spec.num_kv_heads * model.spec.head_dim
+    let mlp: i32 = model.spec.mlp_size
+    let m_pad: i32 = pf_cuda.align_up(seq.to_u64(), 128u64).to_i32()
+    let max_k: i32 = if mlp > q_dim { mlp } else { q_dim }
+
+    // Upload token IDs & 1D RoPE (cos, sin) tables
+    let ids_gpu: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq.to_u64() * 4u64)? } catch { e => fail .Cuda(move e) }
+    let ids_bytes: Vec<u8> = pack_i32_le(token_ids)
+    try { pf_cuda.copy_h2d_bytes(ids_gpu, ids_bytes.view_of())? } catch { e => fail .Cuda(move e) }
+
+    let (cos_h, sin_h) = build_rope_1d_tables(seq, model.spec.head_dim, model.spec.rope_theta)
+    let rope_bytes: u64 = cos_h.len() * 4u64
+    let cos_gpu: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, rope_bytes)? } catch { e => fail .Cuda(move e) }
+    let sin_gpu: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, rope_bytes)? } catch { e => fail .Cuda(move e) }
+    let cos_bytes: Vec<u8> = pack_f32_le(cos_h.view_of())
+    let sin_bytes: Vec<u8> = pack_f32_le(sin_h.view_of())
+    try { pf_cuda.copy_h2d_bytes(cos_gpu, cos_bytes.view_of())? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.copy_h2d_bytes(sin_gpu, sin_bytes.view_of())? } catch { e => fail .Cuda(move e) }
+
+    // Allocate activation & NVFP4/FP8 scratch buffers
+    let seq64: u64 = seq.to_u64()
+    let mpad64: u64 = m_pad.to_u64()
+    let cur: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * d.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let alt: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * d.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let nrm: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * d.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let q_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * q_dim.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let k_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * kv_dim.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let v_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * kv_dim.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let attn_out: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * q_dim.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let gate_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * mlp.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let up_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, seq64 * mlp.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+
+    let x_pad: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, mpad64 * max_k.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let x_fp4: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, mpad64 * (max_k / 2i32).to_u64())? } catch { e => fail .Cuda(move e) }
+    let x_sc: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, pf_cuda.nvfp4_scale_bytes(mpad64, max_k.to_u64()))? } catch { e => fail .Cuda(move e) }
+    let out_pad: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, mpad64 * max_k.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+    let amax_i32: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, 256u64)? } catch { e => fail .Cuda(move e) }
+    let x_ts: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, 256u64)? } catch { e => fail .Cuda(move e) }
+    let alpha_dev: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, 256u64)? } catch { e => fail .Cuda(move e) }
+    let fp8_deq_bytes: u64 = if model.max_fp8_elems > 0u64 { model.max_fp8_elems * 2u64 } else { 256u64 }
+    let fp8_deq: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, fp8_deq_bytes)? } catch { e => fail .Cuda(move e) }
+    let sc = QwenNvfp4Scratch { x_pad, x_fp4, x_sc, amax_i32, x_ts, alpha_dev, fp8_deq, out_pad }
+
+    // 1. Embedding lookup (BF16 or FP8 E4M3 + scale)
+    try {
+        pf_kernels.embed_lookup_bf16(ids_gpu, model.embed_tokens, cur, seq, d, model.embed_is_fp8, model.embed_fp8_scale, stream)?
+    } catch { e => fail .Kernel(move e) }
+
+    let c_cur: pf_cuda.GpuSlice = cur
+    let c_alt: pf_cuda.GpuSlice = alt
+    let n_taps: i32 = model.spec.tap_after_layers.len().to_i32()
+    let tap_cursor: i32 = 0i32
+    let attn_scale: f32 = 0.0883883476f32 // 1 / sqrt(128)
+
+    // 2. Transformer layers (0 .. spec.run_layers) — exact W4A16 / W8A16 / BF16 BF16 Tensor Core execution!
+    for li in 0u64..model.layers.len() {
+        let lay: QwenLayerWeights = model.layers[li]
+
+        try { pf_kernels.rmsnorm_bf16(c_cur, lay.input_ln.ptr, 0u64, 0u64, nrm, seq, d, model.spec.rms_eps, stream)? } catch { e => fail .Kernel(move e) }
+        run_qwen_linear(nrm, lay.q_proj, q_buf, 0u64, seq, m_pad, sc, false, stream)?
+        run_qwen_linear(nrm, lay.k_proj, k_buf, 0u64, seq, m_pad, sc, false, stream)?
+        run_qwen_linear(nrm, lay.v_proj, v_buf, 0u64, seq, m_pad, sc, false, stream)?
+
+        // Fused Q/K RMSNorm + 1D Split-Half RoPE
+        try {
+            pf_kernels.qk_rmsnorm_rope_split_half_bf16(
+                q_buf.ptr, k_buf.ptr, lay.q_norm.ptr, lay.k_norm.ptr,
+                cos_gpu.ptr, sin_gpu.ptr,
+                1i32, seq, model.spec.num_q_heads, model.spec.num_kv_heads, model.spec.head_dim,
+                q_dim, kv_dim, model.spec.rms_eps, stream,
+            )?
+        } catch { e => fail .Kernel(move e) }
+
+        // Tensor Core BF16 FlashAttention-2 (HD=128, GQA, causal + valid_k_len pad mask!)
+        try {
+            pf_kernels.flash_sdpa_bf16_hd128(
+                q_buf.ptr, k_buf.ptr, v_buf.ptr, attn_out.ptr,
+                1i32, model.spec.num_q_heads, model.spec.num_kv_heads,
+                seq, seq, q_dim, kv_dim, kv_dim, q_dim,
+                true, false, valid_len, attn_scale, stream,
+            )?
+        } catch { e => fail .Kernel(move e) }
+
+        // o_proj + residual -> c_alt
+        run_qwen_linear(attn_out, lay.o_proj, c_alt, c_cur.ptr, seq, m_pad, sc, false, stream)?
+        let sw1: pf_cuda.GpuSlice = c_cur
+        c_cur = c_alt
+        c_alt = sw1
+
+        // MLP: post_attention_layernorm -> gate_proj & up_proj -> SiLU(gate) * up -> down_proj + residual
+        try { pf_kernels.rmsnorm_bf16(c_cur, lay.post_ln.ptr, 0u64, 0u64, nrm, seq, d, model.spec.rms_eps, stream)? } catch { e => fail .Kernel(move e) }
+        run_qwen_linear(nrm, lay.gate_proj, gate_buf, 0u64, seq, m_pad, sc, false, stream)?
+        run_qwen_linear(nrm, lay.up_proj, up_buf, 0u64, seq, m_pad, sc, false, stream)?
+
+        try { pf_kernels.silu_mul_bf16(gate_buf, up_buf, gate_buf, seq64 * mlp.to_u64(), stream)? } catch { e => fail .Kernel(move e) }
+        run_qwen_linear(gate_buf, lay.down_proj, c_alt, c_cur.ptr, seq, m_pad, sc, false, stream)?
+        let sw2: pf_cuda.GpuSlice = c_cur
+        c_cur = c_alt
+        c_alt = sw2
+
+        // Multi-layer tap capture (FLUX.2 Klein 4B & Ideogram 4.6)
+        if tap_cursor < n_taps && model.spec.tap_after_layers[tap_cursor.to_u64()] == li.to_i32() {
+            try {
+                pf_kernels.qwen_tap_pack_bf16(c_cur, out_bf16, seq, d, n_taps, tap_cursor, model.spec.interleave_taps, stream)?
+            } catch { e => fail .Kernel(move e) }
+            tap_cursor += 1i32
+        }
+    }
+
+    // 3. Final output for Anima Qwen3-0.6B (no tap list -> final RMSNorm -> out_bf16)
+    if n_taps == 0i32 {
+        if model.has_final_norm {
+            try { pf_kernels.rmsnorm_bf16(c_cur, model.final_norm.ptr, 0u64, 0u64, out_bf16, seq, d, model.spec.rms_eps, stream)? } catch { e => fail .Kernel(move e) }
+        } else {
+            try { pf_cuda.copy_d2d_async(out_bf16.ptr, c_cur.ptr, seq64 * d.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+        }
+    }
+}

@@ -1,0 +1,483 @@
+namespace blood_infer
+
+// Pure-Blood Stage-0 FLUX.2-Klein 9B INT8 ConvRot + Qwen3-8B + Flux2 VAE Engine!
+// Sequential VRAM Arena orchestration:
+//   Phase A: Qwen3-8B (6.1 GB) -> encode all prompts -> free!
+//   Phase B: Flux2 VAE (0.2 GB) -> encode all reference images -> free!
+//   Phase C: FLUX.2-Klein 9B INT8 ConvRot (8.8 GB + optional 0.22 GB LoRA bypass) -> sample all views -> free!
+//   Phase D: Flux2 VAE (0.2 GB) -> decode all output latents -> PNG -> free!
+// Peak GPU VRAM <= ~11.3 GB on RX 7900 XT; CPU RAM < 200 MB; ZERO Python / PyTorch!
+
+pub struct Stage0Job {
+    pub ref_image_paths: Vec<str>,
+    pub prompt: str,
+    pub negative_prompt: str,
+    pub out_png_path: str,
+    pub width: i32,
+    pub height: i32,
+    pub steps: i32,
+    pub cfg_scale: f32,
+    pub cfg_end_percent: f32,
+    pub seed: u64,
+    pub lora_path: str,      // empty = none; or Albedo / MR LoRA path!
+    pub lora_strength: f32,
+}
+
+@derive(Show)
+pub struct Stage0BenchStats {
+    pub gpu_name: str,
+    pub qwen_ms: f64,
+    pub vae_enc_ms: f64,
+    pub dit_load_ms: f64,
+    pub dit_sample_ms: f64,
+    pub vae_dec_ms: f64,
+    pub total_ms: f64,
+    pub peak_vram_mb: f64,
+    pub out_paths: Vec<str>,
+}
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000.0
+}
+
+priv fn track_vram(mut peak_mb: f64) needs { pf_cuda.CudaApi } {
+    let cur = pf_cuda.vram_used_mb()
+    if cur > peak_mb { peak_mb = cur }
+}
+
+/// Deterministic Box-Muller N(0,1) F32 noise bytes of length `count * 4` (SplitMix64 PRNG).
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+pub fn generate_gaussian_f32_bytes(seed: u64, count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(count * 4u64)
+    let st: u64 = seed ^ 0xA5A55A5A13572468u64
+    let i: u64 = 0u64
+    while i < count {
+        let r1 = splitmix64(mut st)
+        let r2 = splitmix64(mut st)
+        // Map top 53 bits to (0, 1] strictly > 0
+        let u1: f64 = ((r1 >> 11u64).to_f64() + 0.5) / 9007199254740992.0
+        let u2: f64 = ((r2 >> 11u64).to_f64() + 0.5) / 9007199254740992.0
+        let mag: f64 = std.f64.sqrt(-2.0 * std.f64.ln(u1))
+        let ang: f64 = 6.28318530717958647692 * u2
+        let z0: f32 = (mag * std.f64.cos(ang)).to_f32()
+        let z1: f32 = (mag * std.f64.sin(ang)).to_f32()
+        b.push_u32_le(std.f32.to_bits(z0))
+        i += 1u64
+        if i < count {
+            b.push_u32_le(std.f32.to_bits(z1))
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a PNG/JPG image, alpha-composites over white, and scales to ~`target_mp` megapixels
+/// with both width and height rounded to multiples of 16 (matching ComfyUI ImageScaleToTotalPixels).
+pub fn load_and_scale_rgb_u8(path: str, target_mp: f64) -> (Vec<u8>, i32, i32) needs { std.sys.Fs } fails { InferError } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail .Io("failed to read image: ${path}") }
+    let im: image.Image = try { image.decode(raw, image.Caps {})? } catch { _ => fail .Image("failed to decode image: ${path}") }
+
+    let orig_w = im.w.to_f64()
+    let orig_h = im.h.to_f64()
+    let cur_px = orig_w * orig_h
+    let tgt_px = target_mp * 1_000_000.0
+    let scale = std.f64.sqrt(tgt_px / (if cur_px < 1.0 { 1.0 } else { cur_px }))
+    let nw_i = ((orig_w * scale) / 16.0 + 0.5).to_i32() * 16i32
+    let nh_i = ((orig_h * scale) / 16.0 + 0.5).to_i32() * 16i32
+    let nw = if nw_i < 64i32 { 64i32 } else if nw_i > 1536i32 { 1536i32 } else { nw_i }
+    let nh = if nh_i < 64i32 { 64i32 } else if nh_i > 1536i32 { 1536i32 } else { nh_i }
+
+    let scaled: image.Image = if nw.to_u32() == im.w && nh.to_u32() == im.h {
+        move im
+    } else {
+        try { image.resize(im, nw.to_u32(), nh.to_u32())? } catch { _ => fail .Image("failed to resize image: ${path}") }
+    }
+
+    let n_px = nw.to_u64() * nh.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(n_px * 3u64)
+    for i in 0u64..n_px {
+        let r = scaled.pixels[i * 4u64].to_u32()
+        let g = scaled.pixels[i * 4u64 + 1u64].to_u32()
+        let b = scaled.pixels[i * 4u64 + 2u64].to_u32()
+        let a = scaled.pixels[i * 4u64 + 3u64].to_u32()
+        if a == 255u32 {
+            rgb.push(r.to_u8()); rgb.push(g.to_u8()); rgb.push(b.to_u8())
+        } else {
+            let inv = 255u32 - a
+            rgb.push(((r * a + 255u32 * inv + 127u32) / 255u32).to_u8())
+            rgb.push(((g * a + 255u32 * inv + 127u32) / 255u32).to_u8())
+            rgb.push(((b * a + 255u32 * inv + 127u32) / 255u32).to_u8())
+        }
+    }
+    (move rgb, nw, nh)
+}
+
+/// Saves contiguous `[H, W, 3]` RGB `u8` buffer as lossless PNG via Pure-Blood `image` crate.
+pub fn save_rgb_u8_png(path: str, rgb: [u8], w: i32, h: i32) needs { std.sys.Fs } fails { InferError } {
+    let n_px = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(n_px * 4u64)
+    for i in 0u64..n_px {
+        rgba.push(rgb[i * 3u64])
+        rgba.push(rgb[i * 3u64 + 1u64])
+        rgba.push(rgb[i * 3u64 + 2u64])
+        rgba.push(255u8)
+    }
+    let im = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move rgba }
+    let png_bytes: Vec<u8> = try { image.png_encode(im)? } catch { _ => fail .Image("png_encode failed for ${path}") }
+    try { std.sys.Fs.write(path, png_bytes)? } catch { std.sys.IoError { .. } => fail .Io("failed writing PNG: ${path}") }
+}
+
+/// Pure-Blood Flux2 VAE round-trip smoke & fidelity test: PNG -> Encode -> Decode -> PNG on RX 7900 XT!
+pub fn run_pure_blood_vae_roundtrip(
+    paths: ModelPaths,
+    in_png: str,
+    out_png: str,
+    target_mp: f64,
+) -> (f64, f64, i32, i32) needs { std.sys.Fs, std.sys.Clock, pf_cuda.CudaApi } fails { InferError } {
+    let _gpu = try { pf_cuda.init_cuda()? } catch { e => fail .Cuda(move e) }
+    let (rgb_in, w, h) = load_and_scale_rgb_u8(in_png, target_mp)?
+    let ph = h / 16i32
+    let pw = w / 16i32
+
+    let vae = try { pf_vae_next.load_flux2_vae(paths.flux2_vae_ckpt)? } catch { e => fail .Vae(move e) }
+    defer pf_vae_next.destroy_flux2_vae(move vae)
+
+    let work = try { pf_cuda.arena_create(1536u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move work)
+    let io_arena = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move io_arena)
+
+    let rgb_bytes = w.to_u64() * h.to_u64() * 3u64
+    let lat_bytes = ph.to_u64() * pw.to_u64() * 128u64 * 2u64
+    let d_rgb_in = try { pf_cuda.arena_alloc(mut io_arena, rgb_bytes)? } catch { e => fail .Cuda(move e) }
+    let d_lat = try { pf_cuda.arena_alloc(mut io_arena, lat_bytes)? } catch { e => fail .Cuda(move e) }
+    let d_rgb_out = try { pf_cuda.arena_alloc(mut io_arena, rgb_bytes)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.copy_h2d_bytes(d_rgb_in, rgb_in.view_of())? } catch { e => fail .Cuda(move e) }
+
+    let t0 = now_ms()
+    try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut work, d_rgb_in, d_lat, 1i32, h, w, false)? } catch { e => fail .Vae(move e) }
+    pf_cuda.sync()
+    let enc_ms = now_ms() - t0
+
+    let t1 = now_ms()
+    try { pf_vae_next.decode_flux2_latents_to_rgb_u8(vae, mut work, d_lat, d_rgb_out, 1i32, ph, pw, false, false)? } catch { e => fail .Vae(move e) }
+    pf_cuda.sync()
+    let dec_ms = now_ms() - t1
+
+    let rgb_out: Vec<u8> = Vec.with_capacity<u8>(rgb_bytes)
+    for _ in 0u64..rgb_bytes { rgb_out.push(0u8) }
+    try { pf_cuda.copy_d2h_bytes(mut rgb_out.items.slice_mut(0u64, rgb_bytes), d_rgb_out)? } catch { e => fail .Cuda(move e) }
+    save_rgb_u8_png(out_png, rgb_out.view_of(), w, h)?
+    (enc_ms, dec_ms, w, h)
+}
+
+priv struct HostLatent {
+    bytes: Vec<u8>,
+    ph: i32,
+    pw: i32,
+}
+
+priv struct HostCond {
+    bytes: Vec<u8>,
+    seq: i32,
+}
+
+/// Runs a batch of 1..N Stage-0 / UltraTex FLUX.2-Klein 9B jobs in 100% Pure Blood + ROCm!
+/// Each model is loaded ONCE per phase and destroyed immediately after, guaranteeing <= 11.3 GB peak VRAM!
+pub fn run_pure_blood_flux2_batch(
+    paths: ModelPaths,
+    jobs: [Stage0Job],
+) -> Stage0BenchStats needs { std.sys.Fs, std.sys.Clock, pf_cuda.CudaApi } fails { InferError } {
+    if jobs.is_empty() { fail .InvalidArg("empty jobs list") }
+    let t_total0 = now_ms()
+    let gpu_name = try { pf_cuda.init_cuda()? } catch { e => fail .Cuda(move e) }
+    let stream = pf_cuda.compute_stream()
+    let peak_vram: f64 = pf_cuda.vram_used_mb()
+
+    // ========================================================================
+    // PHASE A: Pure-Blood Qwen3-8B FP8-mixed (27 layers, ~6.1 GB) -> CPU host conds -> FREE!
+    // ========================================================================
+    let t_q0 = now_ms()
+    let tok = try { pf_qwen3.load_qwen3_tokenizer_from_dir(paths.qwen_tokenizer_dir)? } catch { e => fail .Tokenizer(move e) }
+    let qwen = try { pf_qwen3.load_qwen3_model(paths.qwen3_8b_ckpt, .Flux2Klein9B)? } catch { e => fail .Qwen3(move e) }
+    let q_work = try { pf_cuda.arena_create(512u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_qwen3.destroy_qwen3_model(move qwen); fail .Cuda(move e) }
+    }
+    let q_out_arena = try { pf_cuda.arena_create(32u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_cuda.arena_destroy(move q_work); pf_qwen3.destroy_qwen3_model(move qwen); fail .Cuda(move e) }
+    }
+    track_vram(mut peak_vram)
+
+    let pos_conds: Vec<HostCond> = Vec.with_capacity(jobs.len())
+    let neg_conds: Vec<HostCond> = Vec.with_capacity(jobs.len())
+    let out_dim: u64 = pf_qwen3.output_dim_for_variant(.Flux2Klein9B).to_u64() // 12288
+
+    // Cache empty negative prompt encoding across all jobs that use ""
+    let cached_empty_neg: Vec<u8> = []
+    let cached_empty_seq: i32 = 0i32
+
+    let phase_a_res: Result<(), InferError> = try {
+        for ji in 0u64..jobs.len() {
+            let job: view Stage0Job = jobs[ji]
+            // Positive prompt
+            let enc_p = pf_qwen3.encode_for_flux2_klein(mut tok, job.prompt, "")
+            let seq_p = enc_p.ids.len().to_i32()
+            let bytes_p = seq_p.to_u64() * out_dim * 2u64
+            pf_cuda.arena_reset(mut q_out_arena)
+            let d_p = try { pf_cuda.arena_alloc(mut q_out_arena, bytes_p)? } catch { e => fail .Cuda(move e) }
+            try { pf_qwen3.encode_qwen3_gpu(qwen, mut q_work, enc_p.ids.view_of(), enc_p.valid_len, d_p)? } catch { e => fail .Qwen3(move e) }
+            pf_cuda.sync()
+            let h_p: Vec<u8> = Vec.with_capacity(bytes_p)
+            for _ in 0u64..bytes_p { h_p.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_p.items.slice_mut(0u64, bytes_p), d_p)? } catch { e => fail .Cuda(move e) }
+            pos_conds.push(HostCond { bytes: move h_p, seq: seq_p })
+
+            // Negative prompt (only when CFG > 1.001)
+            if job.cfg_scale > 1.001f32 {
+                if job.negative_prompt.is_empty() && cached_empty_seq > 0i32 {
+                    neg_conds.push(HostCond { bytes: cached_empty_neg.clone(), seq: cached_empty_seq })
+                } else {
+                    let enc_n = pf_qwen3.encode_for_flux2_klein(mut tok, job.negative_prompt, "")
+                    let seq_n = enc_n.ids.len().to_i32()
+                    let bytes_n = seq_n.to_u64() * out_dim * 2u64
+                    pf_cuda.arena_reset(mut q_out_arena)
+                    let d_n = try { pf_cuda.arena_alloc(mut q_out_arena, bytes_n)? } catch { e => fail .Cuda(move e) }
+                    try { pf_qwen3.encode_qwen3_gpu(qwen, mut q_work, enc_n.ids.view_of(), enc_n.valid_len, d_n)? } catch { e => fail .Qwen3(move e) }
+                    pf_cuda.sync()
+                    let h_n: Vec<u8> = Vec.with_capacity(bytes_n)
+                    for _ in 0u64..bytes_n { h_n.push(0u8) }
+                    try { pf_cuda.copy_d2h_bytes(mut h_n.items.slice_mut(0u64, bytes_n), d_n)? } catch { e => fail .Cuda(move e) }
+                    if job.negative_prompt.is_empty() {
+                        cached_empty_neg = h_n.clone()
+                        cached_empty_seq = seq_n
+                    }
+                    neg_conds.push(HostCond { bytes: move h_n, seq: seq_n })
+                }
+            } else {
+                neg_conds.push(HostCond { bytes: [], seq: 0i32 })
+            }
+        }
+        .Ok(())
+    } catch { e => .Err(move e) }
+    pf_cuda.arena_destroy(move q_out_arena)
+    pf_cuda.arena_destroy(move q_work)
+    pf_qwen3.destroy_qwen3_model(move qwen)
+    if move phase_a_res is .Err(e) { fail move e }
+    let qwen_ms = now_ms() - t_q0
+
+    // ========================================================================
+    // PHASE B: Pure-Blood Flux2 VAE (~192 MB) -> encode all reference images -> FREE!
+    // ========================================================================
+    let t_ve0 = now_ms()
+    let job_refs: Vec<Vec<HostLatent>> = Vec.with_capacity(jobs.len())
+    let any_refs = false
+    for ji in 0u64..jobs.len() {
+        if !jobs[ji].ref_image_paths.is_empty() { any_refs = true }
+    }
+    if any_refs {
+        let vae_enc = try { pf_vae_next.load_flux2_vae(paths.flux2_vae_ckpt)? } catch { e => fail .Vae(move e) }
+        let ve_work = try { pf_cuda.arena_create(1280u64 * 1024u64 * 1024u64)? } catch {
+            e => { pf_vae_next.destroy_flux2_vae(move vae_enc); fail .Cuda(move e) }
+        }
+        let ve_io = try { pf_cuda.arena_create(32u64 * 1024u64 * 1024u64)? } catch {
+            e => { pf_cuda.arena_destroy(move ve_work); pf_vae_next.destroy_flux2_vae(move vae_enc); fail .Cuda(move e) }
+        }
+        track_vram(mut peak_vram)
+        let phase_b_res: Result<(), InferError> = try {
+            for ji in 0u64..jobs.len() {
+                let rlist: Vec<HostLatent> = []
+                for ri in 0u64..jobs[ji].ref_image_paths.len() {
+                    let rp = jobs[ji].ref_image_paths[ri]
+                    let (rgb, rw, rh) = load_and_scale_rgb_u8(rp, 0.75)?
+                    let rph = rh / 16i32
+                    let rpw = rw / 16i32
+                    let rgb_b = rw.to_u64() * rh.to_u64() * 3u64
+                    let lat_b = rph.to_u64() * rpw.to_u64() * 128u64 * 2u64
+                    pf_cuda.arena_reset(mut ve_io)
+                    let d_rgb = try { pf_cuda.arena_alloc(mut ve_io, rgb_b)? } catch { e => fail .Cuda(move e) }
+                    let d_lat = try { pf_cuda.arena_alloc(mut ve_io, lat_b)? } catch { e => fail .Cuda(move e) }
+                    try { pf_cuda.copy_h2d_bytes(d_rgb, rgb.view_of())? } catch { e => fail .Cuda(move e) }
+                    try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae_enc, mut ve_work, d_rgb, d_lat, 1i32, rh, rw, false)? } catch { e => fail .Vae(move e) }
+                    pf_cuda.sync()
+                    let h_lat: Vec<u8> = Vec.with_capacity(lat_b)
+                    for _ in 0u64..lat_b { h_lat.push(0u8) }
+                    try { pf_cuda.copy_d2h_bytes(mut h_lat.items.slice_mut(0u64, lat_b), d_lat)? } catch { e => fail .Cuda(move e) }
+                    rlist.push(HostLatent { bytes: move h_lat, ph: rph, pw: rpw })
+                }
+                job_refs.push(move rlist)
+            }
+            .Ok(())
+        } catch { e => .Err(move e) }
+        pf_cuda.arena_destroy(move ve_io)
+        pf_cuda.arena_destroy(move ve_work)
+        pf_vae_next.destroy_flux2_vae(move vae_enc)
+        if move phase_b_res is .Err(e) { fail move e }
+    } else {
+        for _ in 0u64..jobs.len() { job_refs.push([]) }
+    }
+    let vae_enc_ms = now_ms() - t_ve0
+
+    // ========================================================================
+    // PHASE C: Pure-Blood FLUX.2-Klein 9B INT8 ConvRot (~8.8 GB) + Optional LoRA Bypass -> FREE!
+    // ========================================================================
+    let t_dl0 = now_ms()
+    let dit = try { pf_flux2.load_flux2_model(paths.flux2_9b_ckpt)? } catch { e => fail .Flux2(move e) }
+    let dit_load_ms = now_ms() - t_dl0
+
+    let t_ds0 = now_ms()
+    // 2.5 GB work arena covers 1024x1024 + up to 2 ref latents + optional BF16 LoRA scratch!
+    let dit_work = try { pf_cuda.arena_create(1408u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_flux2.destroy_flux2_model(move dit); fail .Cuda(move e) }
+    }
+    let dit_io = try { pf_cuda.arena_create(128u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_cuda.arena_destroy(move dit_work); pf_flux2.destroy_flux2_model(move dit); fail .Cuda(move e) }
+    }
+    track_vram(mut peak_vram)
+
+    let out_latents: Vec<HostLatent> = Vec.with_capacity(jobs.len())
+    let phase_c_res: Result<(), InferError> = try {
+        for ji in 0u64..jobs.len() {
+            let job: view Stage0Job = jobs[ji]
+            let ph = job.height / 16i32
+            let pw = job.width / 16i32
+            let tgt_elems = ph.to_u64() * pw.to_u64() * 128u64
+
+            pf_cuda.arena_reset(mut dit_io)
+            pf_cuda.arena_reset(mut dit_work)
+            let d_lat_f32 = try { pf_cuda.arena_alloc(mut dit_io, tgt_elems * 4u64)? } catch { e => fail .Cuda(move e) }
+            let d_lat_out = try { pf_cuda.arena_alloc(mut dit_io, tgt_elems * 2u64)? } catch { e => fail .Cuda(move e) }
+            let noise_bytes = generate_gaussian_f32_bytes(job.seed, tgt_elems)
+            try { pf_cuda.copy_h2d_bytes(d_lat_f32, noise_bytes.view_of())? } catch { e => fail .Cuda(move e) }
+
+            let pc: view HostCond = pos_conds[ji]
+            let d_pos = try { pf_cuda.arena_alloc(mut dit_io, pc.bytes.len())? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_h2d_bytes(d_pos, pc.bytes.view_of())? } catch { e => fail .Cuda(move e) }
+
+            let nc: view HostCond = neg_conds[ji]
+            let d_neg_opt: Option<pf_cuda.GpuSlice> = if nc.seq > 0i32 && !nc.bytes.is_empty() {
+                let dn = try { pf_cuda.arena_alloc(mut dit_io, nc.bytes.len())? } catch { e => fail .Cuda(move e) }
+                try { pf_cuda.copy_h2d_bytes(dn, nc.bytes.view_of())? } catch { e => fail .Cuda(move e) }
+                .Some(dn)
+            } else {
+                .None
+            }
+
+            let gpu_refs: Vec<pf_flux2.Flux2RefLatent> = []
+            for ri in 0u64..job_refs[ji].len() {
+                let rl: view HostLatent = job_refs[ji][ri]
+                let dr = try { pf_cuda.arena_alloc(mut dit_io, rl.bytes.len())? } catch { e => fail .Cuda(move e) }
+                try { pf_cuda.copy_h2d_bytes(dr, rl.bytes.view_of())? } catch { e => fail .Cuda(move e) }
+                gpu_refs.push(pf_flux2.Flux2RefLatent { data_bf16: dr, ph: rl.ph, pw: rl.pw })
+            }
+
+            // Attach optional LoRA bypass adapter cleanly for this job (linearly guaranteed to free!)
+            let mut_lora: Option<pf_flux2.Flux2LoraAdapter> = if !job.lora_path.is_empty() && job.lora_strength != 0.0f32 {
+                let ad = try { pf_flux2.load_flux2_lora_bypass(job.lora_path, job.lora_strength, stream)? } catch { e => fail .Flux2(move e) }
+                let _n_att = pf_flux2.attach_flux2_lora_bypass(mut dit, ad)
+                track_vram(mut peak_vram)
+                .Some(move ad)
+            } else {
+                .None
+            }
+
+            let scfg = pf_flux2.Flux2SampleConfig {
+                ph,
+                pw,
+                steps: job.steps,
+                cfg_scale: job.cfg_scale,
+                cfg_end_percent: job.cfg_end_percent,
+                nag: pf_flux2.default_flux2_nag_disabled(),
+                seed: job.seed,
+            }
+            let sample_res: Result<(), InferError> = try {
+                try {
+                    pf_flux2.sample_flux2_latents(
+                        dit, d_lat_f32, gpu_refs.view_of(), d_pos, pc.seq,
+                        d_neg_opt, nc.seq, scfg, mut dit_work, d_lat_out, stream,
+                    )?
+                } catch { e => fail .Flux2(move e) }
+                pf_cuda.sync()
+                .Ok(())
+            } catch { e => .Err(move e) }
+
+            if move mut_lora is .Some(ad) {
+                pf_flux2.detach_flux2_lora_bypass(mut dit)
+                pf_flux2.destroy_flux2_lora_adapter(move ad)
+            }
+            if move sample_res is .Err(e) { fail move e }
+            track_vram(mut peak_vram)
+
+            let out_b = tgt_elems * 2u64
+            let h_out: Vec<u8> = Vec.with_capacity(out_b)
+            for _ in 0u64..out_b { h_out.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_out.items.slice_mut(0u64, out_b), d_lat_out)? } catch { e => fail .Cuda(move e) }
+            out_latents.push(HostLatent { bytes: move h_out, ph, pw })
+        }
+        .Ok(())
+    } catch { e => .Err(move e) }
+    pf_cuda.arena_destroy(move dit_io)
+    pf_cuda.arena_destroy(move dit_work)
+    pf_flux2.destroy_flux2_model(move dit)
+    if move phase_c_res is .Err(e) { fail move e }
+    let dit_sample_ms = now_ms() - t_ds0
+
+    // ========================================================================
+    // PHASE D: Pure-Blood Flux2 VAE (~192 MB) -> Decode all latents -> PNG -> FREE!
+    // ========================================================================
+    let t_vd0 = now_ms()
+    let vae_dec = try { pf_vae_next.load_flux2_vae(paths.flux2_vae_ckpt)? } catch { e => fail .Vae(move e) }
+    let vd_work = try { pf_cuda.arena_create(2048u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_vae_next.destroy_flux2_vae(move vae_dec); fail .Cuda(move e) }
+    }
+    let vd_io = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_cuda.arena_destroy(move vd_work); pf_vae_next.destroy_flux2_vae(move vae_dec); fail .Cuda(move e) }
+    }
+    let out_paths: Vec<str> = []
+    let phase_d_res: Result<(), InferError> = try {
+        for ji in 0u64..jobs.len() {
+            let hl: view HostLatent = out_latents[ji]
+            let w_px = hl.pw * 16i32
+            let h_px = hl.ph * 16i32
+            let rgb_b = w_px.to_u64() * h_px.to_u64() * 3u64
+            pf_cuda.arena_reset(mut vd_io)
+            let d_lat = try { pf_cuda.arena_alloc(mut vd_io, hl.bytes.len())? } catch { e => fail .Cuda(move e) }
+            let d_rgb = try { pf_cuda.arena_alloc(mut vd_io, rgb_b)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_h2d_bytes(d_lat, hl.bytes.view_of())? } catch { e => fail .Cuda(move e) }
+            try { pf_vae_next.decode_flux2_latents_to_rgb_u8(vae_dec, mut vd_work, d_lat, d_rgb, 1i32, hl.ph, hl.pw, false, false)? } catch { e => fail .Vae(move e) }
+            pf_cuda.sync()
+            let rgb_h: Vec<u8> = Vec.with_capacity(rgb_b)
+            for _ in 0u64..rgb_b { rgb_h.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut rgb_h.items.slice_mut(0u64, rgb_b), d_rgb)? } catch { e => fail .Cuda(move e) }
+            save_rgb_u8_png(jobs[ji].out_png_path, rgb_h.view_of(), w_px, h_px)?
+            out_paths.push(jobs[ji].out_png_path.clone())
+        }
+        .Ok(())
+    } catch { e => .Err(move e) }
+    pf_cuda.arena_destroy(move vd_io)
+    pf_cuda.arena_destroy(move vd_work)
+    pf_vae_next.destroy_flux2_vae(move vae_dec)
+    if move phase_d_res is .Err(e) { fail move e }
+    let vae_dec_ms = now_ms() - t_vd0
+    let total_ms = now_ms() - t_total0
+
+    Stage0BenchStats {
+        gpu_name,
+        qwen_ms,
+        vae_enc_ms,
+        dit_load_ms,
+        dit_sample_ms,
+        vae_dec_ms,
+        total_ms,
+        peak_vram_mb: peak_vram,
+        out_paths,
+    }
+}

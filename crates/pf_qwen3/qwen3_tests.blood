@@ -1,0 +1,91 @@
+namespace pf_qwen3
+
+test "qwen3 variant specs match production Anima, FLUX.2 Klein 4B & Ideogram 4.6" {
+    let a = spec_for_variant(.Anima06B)
+    assert a.num_layers == 28i32 && a.run_layers == 28i32
+    assert a.hidden_size == 1024i32 && a.mlp_size == 3072i32
+    assert a.num_q_heads == 16i32 && a.num_kv_heads == 8i32 && a.head_dim == 128i32
+    assert a.apply_final_norm && output_dim_for_variant(.Anima06B) == 1024i32
+
+    let f = spec_for_variant(.Flux2Klein4B)
+    assert f.num_layers == 36i32 && f.run_layers == 27i32
+    assert f.hidden_size == 2560i32 && f.mlp_size == 9728i32
+    assert f.tap_after_layers.len() == 3u64
+    assert f.tap_after_layers[0u64] == 8i32 && f.tap_after_layers[1u64] == 17i32 && f.tap_after_layers[2u64] == 26i32
+    assert !f.interleave_taps && output_dim_for_variant(.Flux2Klein4B) == 7680i32
+
+    let id = spec_for_variant(.Ideogram46Vl8B)
+    assert id.num_layers == 36i32 && id.run_layers == 36i32
+    assert id.hidden_size == 4096i32 && id.mlp_size == 12288i32
+    assert id.rope_theta > 4_999_999.0 && id.rope_theta < 5_000_001.0
+    assert id.tap_after_layers.len() == 13u64
+    assert id.tap_after_layers[0u64] == 0i32 && id.tap_after_layers[12u64] == 35i32
+    assert id.interleave_taps && output_dim_for_variant(.Ideogram46Vl8B) == 53248i32
+}
+
+test "qwen2 pretokenizer splits single digits, contractions, spaces, and punctuation" {
+    let toks = pretokenize_qwen2("1girl, cat's 2026!\nhello")
+    assert toks.len() >= 8u64
+    assert toks[0u64] == "1"
+    assert toks[1u64] == "girl"
+    assert toks[2u64] == ","
+    assert toks[3u64] == " cat"
+    assert toks[4u64] == "'s"
+    // Digits split 1 at a time in Qwen2!
+    assert toks[5u64] == " "
+    assert toks[6u64] == "2"
+    assert toks[7u64] == "0"
+    assert toks[8u64] == "2"
+    assert toks[9u64] == "6"
+}
+
+test "qwen3 special tokens and chat templates preserve special IDs" {
+    let enc: Map<str, i32> = Map.new<str, i32>()
+    let be: Vec<str> = pf_clip_bpe.build_byte_encoder()
+    for b in 0u64..256u64 {
+        enc.insert(be[b].clone(), b.to_i32())
+    }
+    let specials = qwen25_special_tokens()
+    for i in 0u64..specials.len() {
+        let (s, id) = specials[i]
+        enc.insert(s.clone(), id)
+    }
+    let tok = Qwen3Tokenizer {
+        encoder: move enc,
+        bpe_ranks: Map.new<str, u32>(),
+        byte_encoder: move be,
+        special_tokens: move specials,
+        word_cache: Map.new<str, Vec<i32>>(),
+    }
+    let f_out = encode_for_flux2_klein(mut tok, "hi", "")
+    assert f_out.ids.len() == 512u64
+    assert f_out.ids[0u64] == QWEN_IM_START_TOKEN
+    assert f_out.valid_len < 512i32
+    assert f_out.ids[511u64] == QWEN_PAD_TOKEN
+
+    let id_out = encode_for_ideogram46(mut tok, "hi")
+    assert id_out.ids[0u64] == QWEN_IM_START_TOKEN
+    assert id_out.ids.len() == id_out.valid_len.to_u64()
+    assert id_out.ids.len() < 32u64
+}
+
+test "t5 unigram viterbi segments words and preserves ComfyUI prompt weights" {
+    let json_s: str = "{\"model\":{\"type\":\"Unigram\",\"unk_id\":2,\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"\\u2581\",-2.0],[\"\\u2581cat\",-3.0],[\"\\u2581dog\",-3.5],[\"c\",-6.0],[\"a\",-6.0],[\"t\",-6.0]]}}"
+    let raw: Vec<u8> = std.bytes.of_str(json_s)
+    let tok = try { parse_t5_tokenizer_json(raw.view_of())? } catch { _ => { assert false; T5UnigramTokenizer { vocab: Map.new(), unk_id: 2i32, max_piece_chars: 1u64 } } }
+    let res = encode_for_anima_t5(tok, "(cat:1.4) dog")
+    assert res.ids.len() == 3u64
+    assert res.ids[0u64] == 4i32
+    assert res.weights[0u64] > 1.39f32 && res.weights[0u64] < 1.41f32
+    assert res.ids[1u64] == 5i32
+    assert res.weights[1u64] > 0.99f32 && res.weights[1u64] < 1.01f32
+    assert res.ids[2u64] == T5_EOS_TOKEN
+}
+
+test "1d rope table satisfies cos(0)=1, sin(0)=0 and unit norm" {
+    let (c, s) = build_rope_1d_tables(4i32, 128i32, 5_000_000.0)
+    assert c.len() == 256u64 && s.len() == 256u64
+    assert c[0u64] > 0.9999f32 && s[0u64] > -0.0001f32 && s[0u64] < 0.0001f32
+    let norm2: f32 = c[192u64] * c[192u64] + s[192u64] * s[192u64]
+    assert norm2 > 0.9999f32 && norm2 < 1.0001f32
+}

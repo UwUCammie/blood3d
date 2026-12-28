@@ -1,0 +1,10 @@
+Package {
+    name: "blood3d_mcp"
+    entry: "blood3d_mcp.main"
+    src: "src"
+    deps: [
+        Dep { name: "blood3d_core", source: .Path { path: "../blood3d_core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "blood3d_rocm", source: .Path { path: "../blood3d_rocm" }, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

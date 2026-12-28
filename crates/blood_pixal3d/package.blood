@@ -1,0 +1,11 @@
+Package {
+    name: "blood_pixal3d"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "pf_cuda", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_kernels", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_safetensors", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "blood_vision", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

@@ -1,0 +1,377 @@
+namespace blood_vision
+
+// 100% Pure-Blood DINOv3-L/16 + NAF Feature Upsampler on AMD RDNA 3 (gfx1100 Wave32 HIP)!
+// Loads `dino_v3_L_naf_fp32.safetensors` (1.13 GB FP32 -> ~580 MiB BF16 in ONE linear VramArena).
+// Uses native gfx1100 WMMA FlashAttention-2 (HD=64) + 0-alloc 9x9 Windowed NAF Cross-Attention!
+
+pub const DINO_D: i32 = 1024i32
+pub const DINO_HEADS: i32 = 16i32
+pub const DINO_HD: i32 = 64i32
+pub const DINO_MLP: i32 = 4096i32
+pub const DINO_LAYERS: i32 = 24i32
+pub const DINO_PREFIX: i32 = 5i32 // 1 cls + 4 register tokens
+pub const DINO_EPS: f32 = 1e-5f32
+
+@derive(Copy, Eq, Show)
+pub struct DinoLayerWeights {
+    pub norm1_w: pf_cuda.GpuSlice,
+    pub norm1_b: pf_cuda.GpuSlice,
+    pub q_w: pf_cuda.GpuSlice,
+    pub q_b: pf_cuda.GpuSlice,
+    pub k_w: pf_cuda.GpuSlice,
+    pub v_w: pf_cuda.GpuSlice,
+    pub v_b: pf_cuda.GpuSlice,
+    pub o_w: pf_cuda.GpuSlice,
+    pub o_b: pf_cuda.GpuSlice,
+    pub ls1: pf_cuda.GpuSlice,
+    pub norm2_w: pf_cuda.GpuSlice,
+    pub norm2_b: pf_cuda.GpuSlice,
+    pub up_w: pf_cuda.GpuSlice,
+    pub up_b: pf_cuda.GpuSlice,
+    pub dn_w: pf_cuda.GpuSlice,
+    pub dn_b: pf_cuda.GpuSlice,
+    pub ls2: pf_cuda.GpuSlice,
+}
+
+@derive(Copy, Eq, Show)
+pub struct NafEncBlock {
+    pub norm1_w: pf_cuda.GpuSlice,
+    pub norm1_b: pf_cuda.GpuSlice,
+    pub conv1_w: pf_cuda.GpuSlice,
+    pub conv1_b: pf_cuda.GpuSlice,
+    pub norm2_w: pf_cuda.GpuSlice,
+    pub norm2_b: pf_cuda.GpuSlice,
+    pub conv2_w: pf_cuda.GpuSlice,
+    pub conv2_b: pf_cuda.GpuSlice,
+}
+
+pub linear struct DinoV3NafModel {
+    priv arena: pf_cuda.VramArena,
+    pub cls_token: pf_cuda.GpuSlice,
+    pub reg_tokens: pf_cuda.GpuSlice,
+    pub patch_w: pf_cuda.GpuSlice, // [1024, 768] BF16
+    pub patch_b: pf_cuda.GpuSlice, // [1024] BF16
+    pub layers: Vec<DinoLayerWeights>,
+    pub final_norm_w: pf_cuda.GpuSlice,
+    pub final_norm_b: pf_cuda.GpuSlice,
+    // NAF ImageEncoder (encoder 1x1 + sem_encoder 3x3 + rope periods)
+    pub has_naf: bool,
+    pub naf_enc0_w: pf_cuda.GpuSlice,
+    pub naf_enc0_b: pf_cuda.GpuSlice,
+    pub naf_enc_b1: NafEncBlock,
+    pub naf_enc_b2: NafEncBlock,
+    pub naf_sem0_w: pf_cuda.GpuSlice,
+    pub naf_sem0_b: pf_cuda.GpuSlice,
+    pub naf_sem_b1: NafEncBlock,
+    pub naf_sem_b2: NafEncBlock,
+    pub naf_periods: pf_cuda.GpuSlice, // F32[16]
+}
+
+pub fn destroy_dinov3_naf(move m: DinoV3NafModel) needs { pf_cuda.CudaApi } {
+    let DinoV3NafModel { arena, .. } = move m
+    pf_cuda.arena_destroy(move arena)
+}
+
+priv fn load_naf_block(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    prefix: str,
+    k_area: i32,
+) -> NafEncBlock needs { pf_cuda.CudaApi } fails { VisionError } {
+    NafEncBlock {
+        norm1_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm1.weight")?,
+        norm1_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm1.bias")?,
+        conv1_w: bv_load_conv_ohwi_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.conv1.weight", 128i32, 128i32, k_area)?,
+        conv1_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.conv1.bias")?,
+        norm2_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm2.weight")?,
+        norm2_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.norm2.bias")?,
+        conv2_w: bv_load_conv_ohwi_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.conv2.weight", 128i32, 128i32, k_area)?,
+        conv2_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${prefix}.conv2.bias")?,
+    }
+}
+
+priv fn empty_naf_block() -> NafEncBlock {
+    let z = bv_empty()
+    NafEncBlock { norm1_w: z, norm1_b: z, conv1_w: z, conv1_b: z, norm2_w: z, norm2_b: z, conv2_w: z, conv2_b: z }
+}
+
+pub fn load_naf_only(ckpt_path: str) -> DinoV3NafModel needs { std.sys.Fs, pf_cuda.CudaApi } fails { VisionError } {
+    let hdr = try { pf_safetensors.read_header_from_file(ckpt_path)? } catch { e => fail .Safetensors(move e) }
+    let mapped = try { pf_cuda.mmap_open(ckpt_path)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+    let arena = try { pf_cuda.arena_create(8u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    errdefer pf_cuda.arena_destroy(move arena)
+    let tmp = try { pf_cuda.arena_create(8u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move tmp)
+    let has_naf = hdr.index_by_name.contains("naf.image_encoder.rope.periods")
+    let naf_enc0_w = if has_naf { bv_load_conv_ohwi_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.0.weight", 128i32, 3i32, 1i32)? } else { bv_empty() }
+    let naf_enc0_b = if has_naf { bv_load_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.0.bias")? } else { bv_empty() }
+    let naf_enc_b1 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.1", 1i32)? } else { empty_naf_block() }
+    let naf_enc_b2 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.2", 1i32)? } else { empty_naf_block() }
+    let naf_sem0_w = if has_naf { bv_load_conv_ohwi_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.0.weight", 128i32, 3i32, 9i32)? } else { bv_empty() }
+    let naf_sem0_b = if has_naf { bv_load_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.0.bias")? } else { bv_empty() }
+    let naf_sem_b1 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.1", 9i32)? } else { empty_naf_block() }
+    let naf_sem_b2 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.2", 9i32)? } else { empty_naf_block() }
+    let naf_periods = if has_naf { bv_load_f32(hdr, mapped, mut arena, "naf.image_encoder.rope.periods")? } else { bv_empty() }
+    pf_cuda.sync()
+    let z = bv_empty()
+    DinoV3NafModel {
+        arena: move arena,
+        cls_token: z, reg_tokens: z, patch_w: z, patch_b: z, layers: [], final_norm_w: z, final_norm_b: z,
+        has_naf, naf_enc0_w, naf_enc0_b, naf_enc_b1, naf_enc_b2,
+        naf_sem0_w, naf_sem0_b, naf_sem_b1, naf_sem_b2, naf_periods,
+    }
+}
+
+pub fn load_dinov3_naf(ckpt_path: str) -> DinoV3NafModel needs { std.sys.Fs, pf_cuda.CudaApi } fails { VisionError } {
+    let hdr = try { pf_safetensors.read_header_from_file(ckpt_path)? } catch { e => fail .Safetensors(move e) }
+    let mapped = try { pf_cuda.mmap_open(ckpt_path)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+
+    // 700 MiB covers all 304M DINOv3-L + NAF weights in BF16 with generous margin!
+    let arena = try { pf_cuda.arena_create(700u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    errdefer pf_cuda.arena_destroy(move arena)
+    let tmp = try { pf_cuda.arena_create(64u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.arena_destroy(move tmp)
+
+    let cls_token = bv_load_bf16(hdr, mapped, mut arena, mut tmp, "embeddings.cls_token")?
+    let reg_tokens = bv_load_bf16(hdr, mapped, mut arena, mut tmp, "embeddings.register_tokens")?
+    let patch_w = bv_load_bf16(hdr, mapped, mut arena, mut tmp, "embeddings.patch_embeddings.weight")?
+    let patch_b = bv_load_bf16(hdr, mapped, mut arena, mut tmp, "embeddings.patch_embeddings.bias")?
+
+    let layers: Vec<DinoLayerWeights> = Vec.with_capacity(DINO_LAYERS.to_u64())
+    for i in 0i32..DINO_LAYERS {
+        let p = "layer.${i}"
+        layers.push(DinoLayerWeights {
+            norm1_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm1.weight")?,
+            norm1_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm1.bias")?,
+            q_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.q_proj.weight")?,
+            q_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.q_proj.bias")?,
+            k_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.k_proj.weight")?,
+            v_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.v_proj.weight")?,
+            v_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.v_proj.bias")?,
+            o_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.o_proj.weight")?,
+            o_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.attention.o_proj.bias")?,
+            ls1: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.layer_scale1.lambda1")?,
+            norm2_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm2.weight")?,
+            norm2_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.norm2.bias")?,
+            up_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.up_proj.weight")?,
+            up_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.up_proj.bias")?,
+            dn_w: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.down_proj.weight")?,
+            dn_b: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.mlp.down_proj.bias")?,
+            ls2: bv_load_bf16(hdr, mapped, mut arena, mut tmp, "${p}.layer_scale2.lambda1")?,
+        })
+    }
+    let final_norm_w = bv_load_bf16(hdr, mapped, mut arena, mut tmp, "norm.weight")?
+    let final_norm_b = bv_load_bf16(hdr, mapped, mut arena, mut tmp, "norm.bias")?
+
+    let has_naf = hdr.index_by_name.contains("naf.image_encoder.rope.periods")
+    let naf_enc0_w = if has_naf { bv_load_conv_ohwi_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.0.weight", 128i32, 3i32, 1i32)? } else { bv_empty() }
+    let naf_enc0_b = if has_naf { bv_load_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.0.bias")? } else { bv_empty() }
+    let naf_enc_b1 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.1", 1i32)? } else { empty_naf_block() }
+    let naf_enc_b2 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.encoder.2", 1i32)? } else { empty_naf_block() }
+    let naf_sem0_w = if has_naf { bv_load_conv_ohwi_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.0.weight", 128i32, 3i32, 9i32)? } else { bv_empty() }
+    let naf_sem0_b = if has_naf { bv_load_bf16(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.0.bias")? } else { bv_empty() }
+    let naf_sem_b1 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.1", 9i32)? } else { empty_naf_block() }
+    let naf_sem_b2 = if has_naf { load_naf_block(hdr, mapped, mut arena, mut tmp, "naf.image_encoder.sem_encoder.2", 9i32)? } else { empty_naf_block() }
+    let naf_periods = if has_naf { bv_load_f32(hdr, mapped, mut arena, "naf.image_encoder.rope.periods")? } else { bv_empty() }
+
+    pf_cuda.sync()
+    DinoV3NafModel {
+        arena: move arena,
+        cls_token, reg_tokens, patch_w, patch_b, layers, final_norm_w, final_norm_b,
+        has_naf, naf_enc0_w, naf_enc0_b, naf_enc_b1, naf_enc_b2,
+        naf_sem0_w, naf_sem0_b, naf_sem_b1, naf_sem_b2, naf_periods,
+    }
+}
+
+/// Builds exact DINOv3 2D RoPE `(cos, sin)` tables `[H_p * W_p, 64]` in F32 (`theta = 100.0`).
+pub fn build_dinov3_rope_2d(hp: i32, wp: i32) -> (Vec<f32>, Vec<f32>) {
+    let qtr: i32 = DINO_HD / 4i32 // 16
+    let inv_freq: Vec<f64> = Vec.with_capacity(qtr.to_u64())
+    for k in 0i32..qtr {
+        let e = (4i32 * k).to_f64() / DINO_HD.to_f64()
+        inv_freq.push(1.0 / std.f64.pow(100.0, e))
+    }
+    let n = (hp * wp).to_u64()
+    let cos_v: Vec<f32> = Vec.with_capacity(n * DINO_HD.to_u64())
+    let sin_v: Vec<f32> = Vec.with_capacity(n * DINO_HD.to_u64())
+    for y in 0i32..hp {
+        let cy = (((y.to_f64() + 0.5) / hp.to_f64()) * 2.0 - 1.0) * 6.28318530717958647692
+        for x in 0i32..wp {
+            let cx = (((x.to_f64() + 0.5) / wp.to_f64()) * 2.0 - 1.0) * 6.28318530717958647692
+            // Tile(2): [cy*inv[0..16], cx*inv[0..16], cy*inv[0..16], cx*inv[0..16]]
+            for _rep in 0i32..2i32 {
+                for k in 0u64..qtr.to_u64() {
+                    let a = cy * inv_freq[k]
+                    cos_v.push(std.f64.cos(a).to_f32())
+                    sin_v.push(std.f64.sin(a).to_f32())
+                }
+                for k in 0u64..qtr.to_u64() {
+                    let a = cx * inv_freq[k]
+                    cos_v.push(std.f64.cos(a).to_f32())
+                    sin_v.push(std.f64.sin(a).to_f32())
+                }
+            }
+        }
+    }
+    (cos_v, sin_v)
+}
+
+/// Runs DINOv3-L/16 on a contiguous `[H, W, 3]` RGB u8 image on GPU (`H, W` multiples of 16: 512 or 1024).
+/// Writes `[5 + (H/16)*(W/16), 1024]` BF16 tokens into `out_tokens_bf16`!
+/// (Global tokens = full output; 2D patch grid `[H/16, W/16, 1024]` starts at byte offset `5 * 1024 * 2`!)
+pub fn encode_dinov3_gpu(
+    m: view DinoV3NafModel,
+    rgb_u8_gpu: pf_cuda.GpuSlice,
+    h_px: i32,
+    w_px: i32,
+    skip_norm_elementwise: bool,
+    mut work: pf_cuda.VramArena,
+    out_tokens_bf16: pf_cuda.GpuSlice,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VisionError } {
+    pf_cuda.arena_reset(mut work)
+    let hp = h_px / 16i32
+    let wp = w_px / 16i32
+    let n_patches = hp * wp
+    let seq = DINO_PREFIX + n_patches
+    let seq64 = seq.to_u64()
+    let d64 = DINO_D.to_u64()
+
+    let col = try { pf_cuda.arena_alloc(mut work, n_patches.to_u64() * 768u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let x_cur = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let x_nrm = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let q_buf = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let k_buf = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let v_buf = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let a_out = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let o_buf = try { pf_cuda.arena_alloc(mut work, seq64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let mlp_buf = try { pf_cuda.arena_alloc(mut work, seq64 * DINO_MLP.to_u64() * 2u64)? } catch { e => fail .Cuda(move e) }
+
+    // Upload 2D RoPE tables
+    let (cos_h, sin_h) = build_dinov3_rope_2d(hp, wp)
+    let cos_g = try { pf_cuda.arena_alloc(mut work, cos_h.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+    let sin_g = try { pf_cuda.arena_alloc(mut work, sin_h.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+    bv_upload_f32(cos_g, cos_h.view_of())?
+    bv_upload_f32(sin_g, sin_h.view_of())?
+
+    // 1. Patch embed + prefix tokens [cls (1) | register (4) | patches (hp*wp)]
+    try { pf_cuda.copy_d2d_async(x_cur.ptr, m.cls_token.ptr, d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_cuda.copy_d2d_async(x_cur.ptr + d64 * 2u64, m.reg_tokens.ptr, 4u64 * d64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.dino_patch16_im2col_bf16(rgb_u8_gpu, col, h_px, w_px, stream)? } catch { e => fail .Kernel(move e) }
+    let patch_dst = pf_cuda.GpuSlice { ptr: x_cur.ptr + DINO_PREFIX.to_u64() * d64 * 2u64, bytes: n_patches.to_u64() * d64 * 2u64 }
+    try { pf_cuda.gemm_bf16_bias(col, m.patch_w, m.patch_b.ptr, 0u64, patch_dst, n_patches, DINO_D, 768i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+
+    // 2. 24 ViT blocks (WMMA FlashAttention-2 HD=64!)
+    let attn_scale: f32 = 0.125f32 // 1 / sqrt(64)
+    for li in 0u64..m.layers.len() {
+        let lay = m.layers[li]
+        try { pf_kernels.layernorm_bf16(x_cur, lay.norm1_w.ptr, lay.norm1_b.ptr, x_nrm, seq, DINO_D, DINO_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm_bf16_bias(x_nrm, lay.q_w, lay.q_b.ptr, 0u64, q_buf, seq, DINO_D, DINO_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.gemm_bf16_bias(x_nrm, lay.k_w, 0u64, 0u64, k_buf, seq, DINO_D, DINO_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.gemm_bf16_bias(x_nrm, lay.v_w, lay.v_b.ptr, 0u64, v_buf, seq, DINO_D, DINO_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.dino_rope_bf16(q_buf, k_buf, cos_g, sin_g, seq, DINO_PREFIX, DINO_HEADS, DINO_HD, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.flash_sdpa_bf16_hd64(q_buf.ptr, k_buf.ptr, v_buf.ptr, a_out.ptr, 1i32, DINO_HEADS, DINO_HEADS, seq, seq, DINO_D, DINO_D, DINO_D, DINO_D, attn_scale, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm_bf16_bias(a_out, lay.o_w, lay.o_b.ptr, 0u64, o_buf, seq, DINO_D, DINO_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.layerscale_res_bf16(o_buf, lay.ls1, x_cur, x_cur, seq, DINO_D, stream)? } catch { e => fail .Kernel(move e) }
+
+        try { pf_kernels.layernorm_bf16(x_cur, lay.norm2_w.ptr, lay.norm2_b.ptr, x_nrm, seq, DINO_D, DINO_EPS, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm_bf16_bias(x_nrm, lay.up_w, lay.up_b.ptr, 0u64, mlp_buf, seq, DINO_MLP, DINO_D, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.gelu_exact_bf16(mlp_buf, mlp_buf, seq64 * DINO_MLP.to_u64(), stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm_bf16_bias(mlp_buf, lay.dn_w, lay.dn_b.ptr, 0u64, o_buf, seq, DINO_D, DINO_MLP, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.layerscale_res_bf16(o_buf, lay.ls2, x_cur, x_cur, seq, DINO_D, stream)? } catch { e => fail .Kernel(move e) }
+    }
+
+    // 3. Final LayerNorm -> out_tokens_bf16 (non-affine when skip_norm_elementwise=true for Pixal3D!)
+    let fn_w = if skip_norm_elementwise { 0u64 } else { m.final_norm_w.ptr }
+    let fn_b = if skip_norm_elementwise { 0u64 } else { m.final_norm_b.ptr }
+    try { pf_kernels.layernorm_bf16(x_cur, fn_w, fn_b, out_tokens_bf16, seq, DINO_D, DINO_EPS, stream)? } catch { e => fail .Kernel(move e) }
+}
+
+priv fn run_naf_enc_block(
+    blk: NafEncBlock,
+    x: pf_cuda.GpuSlice,
+    tmp: pf_cuda.GpuSlice,
+    out: pf_cuda.GpuSlice,
+    h: i32,
+    w: i32,
+    is_3x3: bool,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VisionError } {
+    let hw = h * w
+    try { pf_kernels.groupnorm_silu_nhwc_bf16(x, blk.norm1_w.ptr, blk.norm1_b.ptr, tmp, 1i32, hw, 128i32, 8i32, 1e-5f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    if is_3x3 {
+        try { pf_kernels.reflect_conv3x3_nhwc_bf16(tmp, blk.conv1_w, blk.conv1_b.ptr, out, h, w, 128i32, 128i32, stream)? } catch { e => fail .Kernel(move e) }
+    } else {
+        try { pf_cuda.gemm_bf16_bias(tmp, blk.conv1_w, blk.conv1_b.ptr, 0u64, out, hw, 128i32, 128i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    }
+    try { pf_kernels.groupnorm_silu_nhwc_bf16(out, blk.norm2_w.ptr, blk.norm2_b.ptr, tmp, 1i32, hw, 128i32, 8i32, 1e-5f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    if is_3x3 {
+        try { pf_kernels.reflect_conv3x3_nhwc_bf16(tmp, blk.conv2_w, blk.conv2_b.ptr, out, h, w, 128i32, 128i32, stream)? } catch { e => fail .Kernel(move e) }
+    } else {
+        try { pf_cuda.gemm_bf16_bias(tmp, blk.conv2_w, blk.conv2_b.ptr, 0u64, out, hw, 128i32, 128i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    }
+}
+
+/// Runs Pure-Blood NAF 2x Neighborhood-Attention Feature Upsampler (`[hp, wp, 1024]` -> `[out_h, out_w, 1024]` BF16)!
+/// ZERO 512 MB unfold temporaries — runs directly in a single Wave32 HIP kernel!
+pub fn upsample_naf_gpu(
+    m: view DinoV3NafModel,
+    rgb_u8_gpu: pf_cuda.GpuSlice,   // [img_h, img_w, 3] RGB u8 in [0..255]
+    img_h: i32,
+    img_w: i32,
+    lr_feats_nhwc: pf_cuda.GpuSlice,// [hp, wp, 1024] BF16
+    hp: i32,
+    wp: i32,
+    out_h: i32,
+    out_w: i32,
+    mut work: pf_cuda.VramArena,
+    out_hr_nhwc: pf_cuda.GpuSlice,  // [out_h, out_w, 1024] BF16
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VisionError } {
+    if !m.has_naf {
+        try { pf_kernels.bilinear_nhwc_bf16(lr_feats_nhwc, out_hr_nhwc, hp, wp, out_h, out_w, DINO_D, false, stream)? } catch { e => fail .Kernel(move e) }
+        return
+    }
+    pf_cuda.arena_reset(mut work)
+    let ihw = (img_h * img_w).to_u64()
+    let ohw = (out_h * out_w).to_u64()
+    let img_f16 = try { pf_cuda.arena_alloc(mut work, ihw * 3u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let img_bf16 = try { pf_cuda.arena_alloc(mut work, ihw * 3u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.rgb_u8_to_nhwc_f16(rgb_u8_gpu, img_f16, (ihw * 3u64).to_i64(), 1.0f32 / 255.0f32, 0.0f32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.f16_to_bf16(img_f16, img_bf16, ihw * 3u64, stream)? } catch { e => fail .Kernel(move e) }
+
+    let b_enc = try { pf_cuda.arena_alloc(mut work, ihw * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let b_sem = try { pf_cuda.arena_alloc(mut work, ihw * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let b_tmp = try { pf_cuda.arena_alloc(mut work, ihw * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let b_out = try { pf_cuda.arena_alloc(mut work, ihw * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+
+    // 1x1 encoder branch -> b_enc [img_h, img_w, 128]
+    try { pf_cuda.gemm_bf16_bias(img_bf16, m.naf_enc0_w, m.naf_enc0_b.ptr, 0u64, b_enc, img_h * img_w, 128i32, 3i32, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    run_naf_enc_block(m.naf_enc_b1, b_enc, b_tmp, b_out, img_h, img_w, false, stream)?
+    run_naf_enc_block(m.naf_enc_b2, b_out, b_tmp, b_enc, img_h, img_w, false, stream)?
+
+    // 3x3 semantic branch -> b_sem [img_h, img_w, 128]
+    try { pf_kernels.reflect_conv3x3_nhwc_bf16(img_bf16, m.naf_sem0_w, m.naf_sem0_b.ptr, b_sem, img_h, img_w, 3i32, 128i32, stream)? } catch { e => fail .Kernel(move e) }
+    run_naf_enc_block(m.naf_sem_b1, b_sem, b_tmp, b_out, img_h, img_w, true, stream)?
+    run_naf_enc_block(m.naf_sem_b2, b_out, b_tmp, b_sem, img_h, img_w, true, stream)?
+
+    // Pool each 128-ch branch to (out_h, out_w), interleave/concat to [out_h, out_w, 256] (Q), apply RoPE, pool to (hp, wp) (K)
+    let p_enc = try { pf_cuda.arena_alloc(mut work, ohw * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let p_sem = try { pf_cuda.arena_alloc(mut work, ohw * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let q_hr = try { pf_cuda.arena_alloc(mut work, ohw * 256u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    let k_lr = try { pf_cuda.arena_alloc(mut work, (hp * wp).to_u64() * 256u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.avgpool_nhwc_bf16(b_enc, p_enc, img_h, img_w, out_h, out_w, 128i32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.avgpool_nhwc_bf16(b_sem, p_sem, img_h, img_w, out_h, out_w, 128i32, stream)? } catch { e => fail .Kernel(move e) }
+    // Pack [p_enc (128) | p_sem (128)] -> q_hr [ohw, 256] using existing qwen_tap_pack_bf16!
+    try { pf_kernels.qwen_tap_pack_bf16(p_enc, q_hr, (out_h * out_w), 128i32, 2i32, 0i32, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.qwen_tap_pack_bf16(p_sem, q_hr, (out_h * out_w), 128i32, 2i32, 1i32, false, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.naf_rope_nhwc_bf16(q_hr, m.naf_periods, out_h, out_w, 4i32, 64i32, stream)? } catch { e => fail .Kernel(move e) }
+    try { pf_kernels.avgpool_nhwc_bf16(q_hr, k_lr, out_h, out_w, hp, wp, 256i32, stream)? } catch { e => fail .Kernel(move e) }
+
+    // 9x9 Windowed Neighborhood Cross-Attention (4 heads, d_qk=64, d_v=256 -> 1024 channels!)
+    try { pf_kernels.naf_na2d_bf16(q_hr, k_lr, lr_feats_nhwc, out_hr_nhwc, out_h, out_w, hp, wp, 4i32, 64i32, 256i32, 9i32, 9i32, 0.125f32, stream)? } catch { e => fail .Kernel(move e) }
+}

@@ -1,0 +1,29 @@
+# Build artifacts & compiled binaries
+build/
+.blood/
+*.so
+*.o
+*.a
+*.out
+*.dylib
+*.dll
+
+# Local model weights, generated 3D assets & debug renders
+models/
+*.safetensors
+*.onnx
+*.glb
+*.gltf
+*.blend
+*.blend1
+*.mp4
+debug/
+debug_*/
+*.log
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a crash, visual regression, VRAM issue, or build failure.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, command run, and error output.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Hardware & Output of `blood3d status`
+      placeholder: "Paste the JSON output of `blood3d status` and your Blood compiler version."
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true

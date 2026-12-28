@@ -1,0 +1,600 @@
+namespace blood3d_cli
+
+// Pure Blood `blood3d` / `gen3d` CLI.
+// Replaces Python ~/.local/bin/gen3d and exposes direct Blood+ROCm telemetry, GLB inspector,
+// character detail inference, 3D generation, and LoRA inspection from one fast binary!
+
+fn out_ln(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try std.sys.Stdio.write_out(b)
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    out_ln("Blood3D ROCm Studio CLI (Pure Blood + gfx1100 Wave32 HIP)")
+    out_ln("")
+    out_ln("Subcommands:")
+    out_ln("  blood3d status                      Direct sysfs + HIP RX 7900 XT telemetry (<1 ms)")
+    out_ln("  blood3d inspect <model.glb>         Zero-copy binary glTF 2.0 mesh & bounds inspector")
+    out_ln("  blood3d patch-glb <model.glb>       Normalize glTF PBR factors (baseColor/rough/metal=1)")
+    out_ln("  blood3d infer --image <p> [--ref..] Blood ONNX framing + Qwen4-VL character detail inference")
+    out_ln("  blood3d gen [opts] [prompt]         End-to-end Blood 4-View Infer -> Pixal3D MV -> 4K UltraTex GLB")
+    out_ln("  blood3d loras [query]               Zero-copy safetensors LoRA metadata & trigger words")
+    out_ln("  blood3d native-vae <in.png> <out.png> Pure-Blood gfx1100 Flux2 VAE round-trip test")
+    out_ln("  blood3d native-stage0 [opts]         Pure-Blood Qwen3-8B + FLUX.2-Klein 9B INT8 ConvRot synthesis")
+    out_ln("  blood3d native-3d [opts]             Pure-Blood 1024^3 Pixal3D + 448^3 Remesh + 4K UltraTex (--sheet or --front/left/back/right)")
+    out_ln("  blood3d rig-plan <model.glb>         Pure-Blood 22..27 bone anatomical rig solver")
+    out_ln("  blood3d free                        Flush ComfyUI VRAM + trim CPU heap")
+    out_ln("")
+    out_ln("Gen options (also works directly as `gen3d ...`):")
+    out_ln("  --image, -i <path>     Primary input image (1 photo or turnaround sheet)")
+    out_ln("  --ref <path>           Additional reference photo (repeatable)")
+    out_ln("  --sheet <path>         Explicit turnaround sheet image")
+    out_ln("  --quality, -q <preset> fast|game_prop|hero|ultra|studio_aaa|studio_max (default: studio_aaa)")
+    out_ln("  --precision <p>        auto|int8_convrot|bf16 (default: auto)")
+    out_ln("  --rig-pose <pose>      a_pose|t_pose|none (default: a_pose)")
+    out_ln("  --style <style>        Target 3D style override (e.g. 'hyper realistic anime', 'cel-shaded anime', 'Pixar'; default: auto-infer from image)")
+    out_ln("  --no-infer-mv          Disable single-photo 4-view turnaround synthesis")
+    out_ln("  --no-clean             Disable Stage 0 cleanup")
+    out_ln("  --tris <n>             Target triangle count")
+    out_ln("  --tex <n>              Texture size (512|1024|2048|4096)")
+    out_ln("  --name <slug>          Output asset name slug")
+    out_ln("  --seed <n>             Fixed random seed")
+    out_ln("  --json                 Emit raw JSON result")
+}
+
+fn run_gen(cfg: blood3d_core.StudioConfig, args: Vec<str>, start_idx: u64) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    http.Client, blood3d_core.OnnxBridge, blood3d_rocm.HipKernels, blood3d_rocm.SysBridge
+} {
+    let req = blood3d_core.Gen3DRequest {}
+    let json_out = false
+    let i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--image" || a == "-i") && i + 1u64 < args.len() {
+            req.image_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--ref" && i + 1u64 < args.len() {
+            req.reference_paths.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--sheet" && i + 1u64 < args.len() {
+            req.sheet_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if (a == "--quality" || a == "-q") && i + 1u64 < args.len() {
+            req.quality = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--precision" && i + 1u64 < args.len() {
+            req.precision = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--engine" && i + 1u64 < args.len() {
+            req.engine = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--rig-pose" && i + 1u64 < args.len() {
+            req.rig_pose = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--style" && i + 1u64 < args.len() {
+            req.style = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--texturer" && i + 1u64 < args.len() {
+            req.texturer = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--name" && i + 1u64 < args.len() {
+            req.name = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--tris" && i + 1u64 < args.len() {
+            let tr = std.num.parse_u64(args[i + 1u64]) ?? 150000u64
+            req.target_tris = .Some(tr)
+            i = i + 2u64
+        } else if a == "--tex" && i + 1u64 < args.len() {
+            let tv = std.num.parse_u64(args[i + 1u64]) ?? 4096u64
+            req.texture_size = .Some(tv)
+            i = i + 2u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            let sv = std.num.parse_i64(args[i + 1u64]) ?? 42i64
+            req.seed = .Some(sv)
+            i = i + 2u64
+        } else if a == "--no-infer-mv" {
+            req.infer_multiview = .Some(false)
+            i = i + 1u64
+        } else if a == "--no-clean" {
+            req.clean_3d_preprocess = .Some(false)
+            i = i + 1u64
+        } else if a == "--refine-d3d" {
+            req.refine_geometry = .Some(true)
+            i = i + 1u64
+        } else if a == "--json" {
+            json_out = true
+            i = i + 1u64
+        } else if !a.starts_with("-") {
+            if req.prompt.is_empty() {
+                req.prompt = a.clone()
+            } else {
+                req.prompt = "${req.prompt} ${a}"
+            }
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let res = try blood3d_core.execute_3d_pipeline(cfg, req)
+    match move res {
+        .Ok(r) => {
+            if json_out {
+                out_ln(std.json.encode(r))
+            } else {
+                out_ln("GLB: ${r.glb_path}")
+                out_ln("Mode: ${r.mode} | Engine: ${r.engine} | Quality: ${r.quality} | Elapsed: ${r.elapsed_s}s")
+                out_ln("Mesh: ${r.mesh_stats.triangles} tris, ${r.mesh_stats.vertices} verts, ${r.mesh_stats.size_mb} MB")
+                out_ln("Subject: ${r.subject_kind} (should_rig=${r.should_rig})")
+                if r.inferred_character.inferred {
+                    out_ln("Inferred: ${r.inferred_character.subject_summary}")
+                }
+            }
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood3d error: ${e.message}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Live,
+        blood3d_core.OnnxBridge,
+        blood3d_rocm.HipKernels,
+        blood3d_rocm.SysBridge,
+        pf_cuda.CudaApi,
+    } {
+        let cfg = blood3d_core.StudioConfig.from_env()
+        let args = std.os.args()
+        if args.is_empty() {
+            print_usage()
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "-h" || cmd == "--help" || cmd == "help" {
+            print_usage()
+            return 0u8
+        }
+        if cmd == "status" {
+            let t0 = std.sys.Clock.now()
+            let gpu = blood3d_rocm.read_amd_gpu_telemetry()
+            let prof = pf_cuda.active_gpu_profile()
+            let dt_ms = ((std.sys.Clock.now() - t0).to_f64() / 1.0e6)
+            let dt_r = std.f64.floor(dt_ms * 100.0 + 0.5) / 100.0
+            out_ln("{\"telemetry_ms\":${dt_r},\"gpu\":${std.json.encode(gpu)},\"active_profile\":{\"id\":${std.json.encode(prof.id)},\"display_name\":${std.json.encode(prof.display_name)},\"arch_tag\":${std.json.encode(prof.arch_tag)},\"wave_size\":${prof.wave_size},\"int8_sage_attn\":${prof.use_int8_sage_attn},\"convrot256_i8\":${prof.use_convrot256_i8},\"fbcache\":${prof.use_fbcache},\"dual_res_mr_cap\":${prof.dual_res_mr_cap},\"vram_headroom_floor_mb\":${prof.vram_headroom_floor_mb},\"gemm_scratch_cap_mb\":${prof.gemm_scratch_cap_mb}}}")
+            return 0u8
+        }
+        if cmd == "profiles" {
+            let profs = pf_cuda.registered_gpu_profiles()
+            let active = pf_cuda.active_gpu_profile()
+            out_ln("{\"active_profile_id\":${std.json.encode(active.id)},\"registered_count\":${profs.len()}}")
+            for pi in 0u64..profs.len() {
+                let p = profs[pi]
+                out_ln("  - ${p.id} [${p.arch_tag}] (${p.display_name}) | sage_i8=${p.use_int8_sage_attn} fbcache=${p.use_fbcache} dual_mr=${p.dual_res_mr_cap} headroom>=${p.vram_headroom_floor_mb}MB")
+            }
+            return 0u8
+        }
+        if cmd == "inspect" && args.len() >= 2u64 {
+            let res = try blood3d_rocm.inspect_glb_file(args[1])
+            match move res {
+                .Ok(st) => { out_ln(std.json.encode(st)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("inspect error: ${e.message}"); return 1u8 }
+            }
+        }
+        if cmd == "patch-glb" && args.len() >= 2u64 {
+            let strip = args.len() >= 3u64 && args[2] == "--strip-normal-ao"
+            let res = try blood3d_rocm.patch_glb_pbr_file(args[1], strip)
+            match move res {
+                .Ok(ch) => { out_ln("{\"ok\":true,\"changed\":${ch}}"); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("patch-glb error: ${e.message}"); return 1u8 }
+            }
+        }
+        if cmd == "rig-plan" && args.len() >= 2u64 {
+            let h = if args.len() >= 3u64 { std.num.parse_f64(args[2]) ?? 1.70 } else { 1.70 }
+            let res = try blood3d_rig.plan_rig_for_glb_file(args[1], h)
+            match move res {
+                .Ok(plan) => { out_ln(std.json.encode(plan)); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("rig-plan error: ${e.message}"); return 1u8 }
+            }
+        }
+        if cmd == "native-vae" && args.len() >= 3u64 {
+            let paths = blood_infer.default_model_paths()
+            let res = try blood_infer.run_pure_blood_vae_roundtrip(paths, args[1], args[2], 0.75)
+            match move res {
+                .Ok((enc_ms, dec_ms, w, h)) => {
+                    out_ln("{\"ok\":true,\"w\":${w},\"h\":${h},\"enc_ms\":${enc_ms},\"dec_ms\":${dec_ms},\"out\":${std.json.encode(args[2])}}")
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("native-vae error: ${std.text.show<blood_infer.InferError>(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "native-stage0" {
+            let refs: Vec<str> = []
+            let prompt: str = ""
+            let neg: str = ""
+            let out_p: str = "/tmp/blood_stage0.png"
+            let width: i32 = 1024i32
+            let height: i32 = 1024i32
+            let steps: i32 = 12i32
+            let cfg_s: f32 = 4.0f32
+            let cfg_end: f32 = 0.62f32
+            let seed: u64 = 42u64
+            let lora_p: str = ""
+            let lora_str: f32 = 1.0f32
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if (a == "--ref" || a == "-i" || a == "--image") && i + 1u64 < args.len() {
+                    refs.push(args[i + 1u64].clone()); i += 2u64
+                } else if (a == "--prompt" || a == "-p") && i + 1u64 < args.len() {
+                    prompt = args[i + 1u64].clone(); i += 2u64
+                } else if a == "--neg" && i + 1u64 < args.len() {
+                    neg = args[i + 1u64].clone(); i += 2u64
+                } else if (a == "--out" || a == "-o") && i + 1u64 < args.len() {
+                    out_p = args[i + 1u64].clone(); i += 2u64
+                } else if a == "--width" && i + 1u64 < args.len() {
+                    width = (std.num.parse_u64(args[i + 1u64]) ?? 1024u64).to_i32(); i += 2u64
+                } else if a == "--height" && i + 1u64 < args.len() {
+                    height = (std.num.parse_u64(args[i + 1u64]) ?? 1024u64).to_i32(); i += 2u64
+                } else if a == "--size" && i + 1u64 < args.len() {
+                    let s = (std.num.parse_u64(args[i + 1u64]) ?? 1024u64).to_i32()
+                    width = s; height = s; i += 2u64
+                } else if a == "--steps" && i + 1u64 < args.len() {
+                    steps = (std.num.parse_u64(args[i + 1u64]) ?? 12u64).to_i32(); i += 2u64
+                } else if a == "--cfg" && i + 1u64 < args.len() {
+                    cfg_s = (std.num.parse_f64(args[i + 1u64]) ?? 4.0).to_f32(); i += 2u64
+                } else if a == "--cfg-end" && i + 1u64 < args.len() {
+                    cfg_end = (std.num.parse_f64(args[i + 1u64]) ?? 0.62).to_f32(); i += 2u64
+                } else if a == "--seed" && i + 1u64 < args.len() {
+                    seed = std.num.parse_u64(args[i + 1u64]) ?? 42u64; i += 2u64
+                } else if a == "--lora" && i + 1u64 < args.len() {
+                    lora_p = args[i + 1u64].clone(); i += 2u64
+                } else if a == "--lora-strength" && i + 1u64 < args.len() {
+                    lora_str = (std.num.parse_f64(args[i + 1u64]) ?? 1.0).to_f32(); i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let job = blood_infer.Stage0Job {
+                ref_image_paths: move refs,
+                prompt: move prompt,
+                negative_prompt: move neg,
+                out_png_path: move out_p,
+                width, height, steps,
+                cfg_scale: cfg_s,
+                cfg_end_percent: cfg_end,
+                seed,
+                lora_path: move lora_p,
+                lora_strength: lora_str,
+            }
+            let jobs: Vec<blood_infer.Stage0Job> = [move job]
+            let paths = blood_infer.default_model_paths()
+            let res = try blood_infer.run_pure_blood_flux2_batch(paths, jobs.view_of())
+            match move res {
+                .Ok(st) => {
+                    out_ln("{\"ok\":true,\"gpu\":${std.json.encode(st.gpu_name)},\"qwen_ms\":${st.qwen_ms},\"vae_enc_ms\":${st.vae_enc_ms},\"dit_load_ms\":${st.dit_load_ms},\"dit_sample_ms\":${st.dit_sample_ms},\"vae_dec_ms\":${st.vae_dec_ms},\"total_ms\":${st.total_ms},\"peak_vram_mb\":${st.peak_vram_mb}}")
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("native-stage0 error: ${std.text.show<blood_infer.InferError>(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "native-stage0-batch" && args.len() >= 2u64 {
+            let raw_j = try { std.sys.Fs.read(args[1])? } catch { _ => { std.sys.Stdio.eprintln("failed reading batch json"); return 1u8 } }
+            let val = try { std.json.decode_bytes<std.json.Value>(raw_j)? } catch { _ => { std.sys.Stdio.eprintln("invalid batch json"); return 1u8 } }
+            let jobs: Vec<blood_infer.Stage0Job> = []
+            if val is .List { items } {
+                for ji in 0u64..items.len() {
+                    let it = items[ji]
+                    let refs: Vec<str> = []
+                    if it.get_view("refs") is .Some(rv) {
+                        if rv is .List { items: r_it } {
+                            for ri in 0u64..r_it.len() {
+                                if r_it[ri].as_str() is .Some(rs) { refs.push(rs.clone()) }
+                            }
+                        }
+                    }
+                    let prompt = if it.get_view("prompt") is .Some(v) { (v.as_str() ?? "").clone() } else { "" }
+                    let neg = if it.get_view("neg") is .Some(v) { (v.as_str() ?? "").clone() } else { "" }
+                    let out_p = if it.get_view("out") is .Some(v) { (v.as_str() ?? "/tmp/out.png").clone() } else { "/tmp/out.png" }
+                    let width = if it.get_view("width") is .Some(v) { (v.as_u64() ?? 1024u64).to_i32() } else { 1024i32 }
+                    let height = if it.get_view("height") is .Some(v) { (v.as_u64() ?? 1024u64).to_i32() } else { 1024i32 }
+                    let steps = if it.get_view("steps") is .Some(v) { (v.as_u64() ?? 12u64).to_i32() } else { 12i32 }
+                    let cfg_s = if it.get_view("cfg") is .Some(v) { (v.as_f64() ?? 4.0).to_f32() } else { 4.0f32 }
+                    let cfg_end = if it.get_view("cfg_end") is .Some(v) { (v.as_f64() ?? 0.62).to_f32() } else { 0.62f32 }
+                    let seed = if it.get_view("seed") is .Some(v) { v.as_u64() ?? 42u64 } else { 42u64 }
+                    jobs.push(blood_infer.Stage0Job {
+                        ref_image_paths: move refs, prompt, negative_prompt: neg, out_png_path: out_p,
+                        width, height, steps, cfg_scale: cfg_s, cfg_end_percent: cfg_end, seed,
+                        lora_path: "", lora_strength: 1.0f32,
+                    })
+                }
+            }
+            let paths = blood_infer.default_model_paths()
+            let res = try blood_infer.run_pure_blood_flux2_batch(paths, jobs.view_of())
+            match move res {
+                .Ok(st) => {
+                    out_ln("{\"ok\":true,\"count\":${st.out_paths.len()},\"gpu\":${std.json.encode(st.gpu_name)},\"qwen_ms\":${st.qwen_ms},\"vae_enc_ms\":${st.vae_enc_ms},\"dit_load_ms\":${st.dit_load_ms},\"dit_sample_ms\":${st.dit_sample_ms},\"vae_dec_ms\":${st.vae_dec_ms},\"total_ms\":${st.total_ms},\"peak_vram_mb\":${st.peak_vram_mb}}")
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("native-stage0-batch error: ${std.text.show<blood_infer.InferError>(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "native-matte" && args.len() >= 3u64 {
+            let in_p = args[1]
+            let out_p = args[2]
+            let bg_v: u8 = if args.len() >= 4u64 && args[3] == "white" { 255u8 } else { 0u8 }
+            let t0 = std.sys.Clock.now().to_f64() / 1_000_000.0
+            let _gpu = try { pf_cuda.init_cuda()? } catch { e => { std.sys.Stdio.eprintln("cuda init: ${std.text.show<pf_cuda.CudaError>(e)}"); return 1u8 } }
+            let stream = pf_cuda.compute_stream()
+            let raw = try { std.sys.Fs.read(in_p)? } catch { _ => { std.sys.Stdio.eprintln("failed reading ${in_p}"); return 1u8 } }
+            let im: image.Image = try { image.decode(raw, image.Caps {})? } catch { _ => { std.sys.Stdio.eprintln("failed decoding ${in_p}"); return 1u8 } }
+            let w = im.w.to_i32(); let h = im.h.to_i32()
+            let n_px = w.to_u64() * h.to_u64()
+            let rgb: Vec<u8> = Vec.with_capacity(n_px * 3u64)
+            for i in 0u64..n_px {
+                rgb.push(im.pixels[i * 4u64]); rgb.push(im.pixels[i * 4u64 + 1u64]); rgb.push(im.pixels[i * 4u64 + 2u64])
+            }
+            let br_res = try blood_vision.load_birefnet(blood_vision.default_birefnet_path())
+            let br = match move br_res {
+                .Ok(m) => move m,
+                .Err(e) => { std.sys.Stdio.eprintln("birefnet load error: ${std.text.show<blood_vision.VisionError>(e)}"); return 1u8 }
+            }
+            defer blood_vision.destroy_birefnet(move br)
+            let m_res = try blood_vision.run_birefnet_mask(br, rgb.view_of(), w, h, stream)
+            let mask_v = match move m_res {
+                .Ok(mv) => move mv,
+                .Err(e) => { std.sys.Stdio.eprintln("birefnet run error: ${std.text.show<blood_vision.VisionError>(e)}"); return 1u8 }
+            }
+            let sq_res = try blood_vision.crop_to_mask_square(rgb.view_of(), mask_v.view_of(), w, h, 1024i32, 1.1, bg_v)
+            let sq = match move sq_res {
+                .Ok(s) => move s,
+                .Err(e) => { std.sys.Stdio.eprintln("crop error: ${std.text.show<blood_vision.VisionError>(e)}"); return 1u8 }
+            }
+            let png_res = try blood_ultratex.encode_rgb_png_bytes(sq.view_of(), 1024i32, 1024i32)
+            match move png_res {
+                .Ok(pb) => {
+                    let _ = try std.sys.Fs.write(out_p, pb)
+                    let ms = std.sys.Clock.now().to_f64() / 1_000_000.0 - t0
+                    out_ln("{\"ok\":true,\"out\":${std.json.encode(out_p)},\"ms\":${ms},\"vram_mb\":${pf_cuda.vram_used_mb()}}")
+                    return 0u8
+                }
+                .Err(e) => { std.sys.Stdio.eprintln("png encode error: ${std.text.show<blood_ultratex.UltraTexError>(e)}"); return 1u8 }
+            }
+        }
+        if cmd == "native-3d" {
+            let sheet_p: str = ""
+            let sheet_order_csv: str = ""
+            let front_p: str = ""
+            let left_p: str = ""
+            let back_p: str = ""
+            let right_p: str = ""
+            let out_glb: str = "/tmp/blood3d_out.glb"
+            let debug_dir: str = ""
+            let fov_deg: f64 = 20.0
+            let target_tris: u64 = 180000u64
+            let view_res: i32 = 1024i32
+            let tex_res: i32 = 4096i32
+            let steps_ss: i32 = 12i32
+            let steps_512: i32 = 12i32
+            let steps_1024: i32 = 12i32
+            let alb_steps: i32 = 12i32
+            let mr_steps: i32 = 8i32
+            let ut_side_refs: bool = true
+            let force_no_side_refs: bool = false
+            let seed: u64 = 42u64
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if (a == "--sheet" || a == "-s") && i + 1u64 < args.len() { sheet_p = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--sheet-order" && i + 1u64 < args.len() { sheet_order_csv = args[i + 1u64].clone(); i += 2u64 }
+                else if (a == "--front" || a == "-f") && i + 1u64 < args.len() { front_p = args[i + 1u64].clone(); i += 2u64 }
+                else if (a == "--left" || a == "-l") && i + 1u64 < args.len() { left_p = args[i + 1u64].clone(); i += 2u64 }
+                else if (a == "--back" || a == "-b") && i + 1u64 < args.len() { back_p = args[i + 1u64].clone(); i += 2u64 }
+                else if (a == "--right" || a == "-r") && i + 1u64 < args.len() { right_p = args[i + 1u64].clone(); i += 2u64 }
+                else if (a == "--out" || a == "-o") && i + 1u64 < args.len() { out_glb = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--debug-dir" && i + 1u64 < args.len() { debug_dir = args[i + 1u64].clone(); i += 2u64 }
+                else if a == "--fov" && i + 1u64 < args.len() { fov_deg = std.num.parse_f64(args[i + 1u64]) ?? 20.0; i += 2u64 }
+                else if a == "--target-tris" && i + 1u64 < args.len() { target_tris = std.num.parse_u64(args[i + 1u64]) ?? 180000u64; i += 2u64 }
+                else if a == "--view-res" && i + 1u64 < args.len() { view_res = (std.num.parse_u64(args[i + 1u64]) ?? 1024u64).to_i32(); i += 2u64 }
+                else if a == "--tex-res" && i + 1u64 < args.len() { tex_res = (std.num.parse_u64(args[i + 1u64]) ?? 4096u64).to_i32(); i += 2u64 }
+                else if a == "--steps-ss" && i + 1u64 < args.len() { steps_ss = (std.num.parse_u64(args[i + 1u64]) ?? 12u64).to_i32(); i += 2u64 }
+                else if a == "--steps-512" && i + 1u64 < args.len() { steps_512 = (std.num.parse_u64(args[i + 1u64]) ?? 12u64).to_i32(); i += 2u64 }
+                else if a == "--steps-1024" && i + 1u64 < args.len() { steps_1024 = (std.num.parse_u64(args[i + 1u64]) ?? 12u64).to_i32(); i += 2u64 }
+                else if a == "--albedo-steps" && i + 1u64 < args.len() { alb_steps = (std.num.parse_u64(args[i + 1u64]) ?? 16u64).to_i32(); i += 2u64 }
+                else if a == "--mr-steps" && i + 1u64 < args.len() { mr_steps = (std.num.parse_u64(args[i + 1u64]) ?? 10u64).to_i32(); i += 2u64 }
+                else if a == "--ut-side-refs" { ut_side_refs = true; force_no_side_refs = false; i += 1u64 }
+                else if a == "--no-ut-side-refs" { ut_side_refs = false; force_no_side_refs = true; i += 1u64 }
+                else if a == "--seed" && i + 1u64 < args.len() { seed = std.num.parse_u64(args[i + 1u64]) ?? 42u64; i += 2u64 }
+                else { i += 1u64 }
+            }
+            if !debug_dir.is_empty() {
+                let mk = std.sys.Command {
+                    program: "mkdir",
+                    args: ["-p", debug_dir.clone()],
+                    cwd: "",
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    timeout_ns: 5_000_000_000u64,
+                }
+                let _ = try std.sys.Process.run_status(mk)
+            }
+            if !sheet_p.is_empty() && front_p.is_empty() {
+                let raw_sh = try { std.sys.Fs.read(sheet_p)? } catch { _ => { std.sys.Stdio.eprintln("native-3d: cannot read --sheet ${sheet_p}"); return 1u8 } }
+                let ord_opt: Option<Vec<str>> = if sheet_order_csv.is_empty() {
+                    .None
+                } else {
+                    let parts: Vec<str> = Vec.new<str>()
+                    let raw_parts = sheet_order_csv.split(",")
+                    for pi in 0..raw_parts.len() {
+                        let t = raw_parts[pi].trim()
+                        if !t.is_empty() { parts.push(t.clone()) }
+                    }
+                    .Some(move parts)
+                }
+                let crops = try { blood3d_core.split_character_sheet(raw_sh, ord_opt)? } catch { e => { std.sys.Stdio.eprintln("native-3d sheet split error: ${e.message}"); return 1u8 } }
+                if crops.contains("left") && !crops.contains("right") {
+                    if crops.lookup("left") is .Some(lb) {
+                        if (try blood3d_core.flip_horizontal_png(lb)) is .Ok(rb) { crops.insert("right", move rb) }
+                    }
+                } else if crops.contains("right") && !crops.contains("left") {
+                    if crops.lookup("right") is .Some(rb) {
+                        if (try blood3d_core.flip_horizontal_png(rb)) is .Ok(lb) { crops.insert("left", move lb) }
+                    }
+                }
+                let crop_dir = if !debug_dir.is_empty() { "${debug_dir}/sheet_crops" } else { "/tmp/blood3d_sheet_crops" }
+                let mk_c = std.sys.Command {
+                    program: "mkdir",
+                    args: ["-p", crop_dir.clone()],
+                    cwd: "",
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    timeout_ns: 5_000_000_000u64,
+                }
+                let _ = try std.sys.Process.run_status(mk_c)
+                if crops.lookup("front") is .Some(b) { let p = "${crop_dir}/front.png"; let _ = try std.sys.Fs.write(p, b); front_p = move p }
+                if crops.lookup("left") is .Some(b)  { let p = "${crop_dir}/left.png";  let _ = try std.sys.Fs.write(p, b); left_p = move p }
+                if crops.lookup("back") is .Some(b)  { let p = "${crop_dir}/back.png";  let _ = try std.sys.Fs.write(p, b); back_p = move p }
+                if crops.lookup("right") is .Some(b) { let p = "${crop_dir}/right.png"; let _ = try std.sys.Fs.write(p, b); right_p = move p }
+                std.sys.Stdio.eprintln("[blood3d native-3d] Auto-split & height-aligned turnaround sheet into ${crop_dir} (front=${!front_p.is_empty()}, left=${!left_p.is_empty()}, back=${!back_p.is_empty()}, right=${!right_p.is_empty()})")
+            }
+            if force_no_side_refs { ut_side_refs = false }
+            if front_p.is_empty() {
+                std.sys.Stdio.eprintln("Usage: blood3d native-3d (--sheet <sheet.png> | --front <png> [--left <png>] [--back <png>] [--right <png>]) --out <out.glb>")
+                return 1u8
+            }
+            let v_paths: Vec<str> = [front_p.clone()]
+            let v_names: Vec<str> = ["front"]
+            if !left_p.is_empty() { v_paths.push(left_p.clone()); v_names.push("left") }
+            if !back_p.is_empty() { v_paths.push(back_p.clone()); v_names.push("back") }
+            if !right_p.is_empty() { v_paths.push(right_p.clone()); v_names.push("right") }
+
+            let p3_cfg = blood_pixal3d.Pixal3DConfig {
+                view_paths: move v_paths,
+                view_names: move v_names,
+                fov_deg,
+                seed,
+                steps_ss,
+                steps_512,
+                steps_1024,
+                target_res: 1024i32,
+            }
+            let p3_res = try blood_pixal3d.run_pixal3d_multiview_to_mesh(blood_pixal3d.default_pixal3d_paths(), p3_cfg)
+            let (raw_mesh, p3_st) = match move p3_res {
+                .Ok(pair) => move pair,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("native-3d pixal3d error: ${std.text.show<blood_pixal3d.Pixal3DError>(e)}")
+                    return 1u8
+                }
+            }
+
+            let ut_cfg = blood_ultratex.UltraTexConfig {
+                front_ref_path: front_p,
+                // Note: UltraTex view 1 ("right" = +X cam) matches character-left (face pointing left),
+                // and view 3 ("left" = -X cam) matches character-right (face pointing right)!
+                right_ref_path: if ut_side_refs { left_p } else { "" },
+                back_ref_path: back_p,
+                left_ref_path: if ut_side_refs { right_p } else { "" },
+                view_res,
+                tex_res,
+                target_tris,
+                albedo_steps: alb_steps,
+                mr_steps,
+                seed: seed + 20u64,
+                out_glb_path: out_glb.clone(),
+                debug_dir,
+            }
+            let ut_res = try blood_ultratex.run_ultratex_4k_pbr(blood_ultratex.default_ultratex_paths(), raw_mesh, ut_cfg)
+            match move ut_res {
+                .Ok(ut_st) => {
+                    let peak_all = if p3_st.peak_vram_mb > ut_st.peak_vram_mb { p3_st.peak_vram_mb } else { ut_st.peak_vram_mb }
+                    let tot_all = p3_st.total_ms + ut_st.total_ms
+                    out_ln("{\"ok\":true,\"out_glb\":${std.json.encode(out_glb)},\"total_ms\":${tot_all},\"peak_vram_mb\":${peak_all},\"pixal3d\":{\"dino_ms\":${p3_st.dino_ms},\"stage1_ss_ms\":${p3_st.stage1_ss_ms},\"stage2_512_ms\":${p3_st.stage2_512_ms},\"stage3_1024_ms\":${p3_st.stage3_1024_ms},\"shape_vae_ms\":${p3_st.shape_vae_ms},\"total_ms\":${p3_st.total_ms},\"peak_vram_mb\":${p3_st.peak_vram_mb},\"vox32\":${p3_st.num_voxels_32},\"vox64\":${p3_st.num_voxels_64},\"raw_verts\":${p3_st.num_verts},\"raw_faces\":${p3_st.num_faces}},\"ultratex\":{\"prep_mesh_ms\":${ut_st.prep_mesh_ms},\"render_normals_ms\":${ut_st.render_normals_ms},\"vae_enc_ms\":${ut_st.vae_enc_ms},\"dit_load_ms\":${ut_st.dit_load_ms},\"albedo_diff_ms\":${ut_st.albedo_diff_ms},\"mr_diff_ms\":${ut_st.mr_diff_ms},\"vae_dec_ms\":${ut_st.vae_dec_ms},\"bake_4k_ms\":${ut_st.bake_4k_ms},\"glb_write_ms\":${ut_st.glb_write_ms},\"total_ms\":${ut_st.total_ms},\"peak_vram_mb\":${ut_st.peak_vram_mb},\"out_tris\":${ut_st.out_tris},\"out_verts\":${ut_st.out_verts}}}")
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("native-3d ultratex error: ${std.text.show<blood_ultratex.UltraTexError>(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "free" {
+            let ok = blood3d_core.comfy_free_vram(cfg)
+            let _ = blood3d_rocm.SysBridge.trim_heap()
+            out_ln("{\"ok\":${ok}}")
+            return 0u8
+        }
+        if cmd == "infer" {
+            let imgs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+            let hint = ""
+            let i: u64 = 1u64
+            while i < args.len() {
+                if (args[i] == "--image" || args[i] == "-i" || args[i] == "--ref") && i + 1u64 < args.len() {
+                    if (try std.sys.Fs.read(args[i + 1u64])) is .Ok(raw) {
+                        imgs.push(move raw)
+                    }
+                    i = i + 2u64
+                } else if args[i] == "--prompt" && i + 1u64 < args.len() {
+                    hint = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if imgs.is_empty() {
+                std.sys.Stdio.eprintln("Usage: blood3d infer --image <path> [--ref <path>]")
+                return 1u8
+            }
+            let framing = try {
+                blood3d_core.analyze_subject_for_3d(imgs[0], cfg.onnx_models_dir)?
+            } catch {
+                _ => blood3d_core.SubjectAnalysis {}
+            }
+            let spec = blood3d_core.infer_character_details_vlm(cfg, imgs, hint)
+            out_ln("{\"framing\":${std.json.encode(framing)},\"inferred\":${std.json.encode(spec)}}")
+            return 0u8
+        }
+        if cmd == "loras" {
+            let loras_dir = cfg.loras_dir()
+            let list: Vec<blood3d_rocm.LoraInfo> = Vec.new<blood3d_rocm.LoraInfo>()
+            if (try std.sys.Fs.list(loras_dir)) is .Ok(entries) {
+                for i in 0..entries.len() {
+                    let name = entries[i].name
+                    if !name.ends_with(".safetensors") { continue }
+                    let full = "${loras_dir}/${name}"
+                    let meta = blood3d_rocm.inspect_safetensors_lora(full)
+                    list.push(blood3d_rocm.LoraInfo {
+                        name: name.clone(),
+                        size_bytes: 0u64,
+                        size_human: "",
+                        meta: move meta,
+                    })
+                }
+            }
+            out_ln(std.json.encode(list))
+            return 0u8
+        }
+        if cmd == "gen" {
+            return run_gen(cfg, args, 1u64)
+        }
+        // Fallback: gen3d-compatible direct flags without `gen` subcommand
+        run_gen(cfg, args, 0u64)
+    }
+}

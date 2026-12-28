@@ -1,0 +1,109 @@
+{
+  "generated_at": "2026-12-28T05:15:00Z",
+  "toolchain": "blood 0.0.23 + ROCm HIP 7.17.0 (gfx1100 Wave32 + INT8 WMMA)",
+  "hardware": {
+    "gpu": "AMD Radeon RX 7900 XT (20,464 MB VRAM, RDNA 3 gfx1100 Wave32)",
+    "active_profile": "amd-rdna3-gfx1100",
+    "cpu": "AMD Ryzen 7 9700X"
+  },
+  "runtime_footprint": {
+    "legacy_python_fastapi_daemon": {
+      "warm_rss_mb": 614.8,
+      "swap_mb": 517.9,
+      "total_ram_mb": 1132.7
+    },
+    "pure_blood_daemon": {
+      "warm_rss_mb": 2.43,
+      "swap_mb": 0.0,
+      "binary_mb": 4.7,
+      "rss_reduction_x": 253.0
+    }
+  },
+  "e2e_4view_1024_4k_pbr_optimization_comparison": {
+    "workload": "4-view aligned 1024x1024 character -> Pixal3D 1024^3 + 448^3 Crisp Solid Remesh + 180K Strict QEM + 14-Axis PCA UVs + UltraTex 4K PBR GLB",
+    "baseline_pure_blood_v1": {
+      "total_s": 186.54,
+      "pixal3d_s": 27.67,
+      "ultratex_s": 158.87,
+      "albedo_diff_s": 82.30,
+      "mr_diff_s": 51.58,
+      "vae_dec_s": 9.35,
+      "dit_load_s": 5.69,
+      "peak_sys_vram_mb": 20101.1,
+      "min_free_vram_buffer_gb": 0.35
+    },
+    "optimized_pure_blood_v2_rdna3_profile": {
+      "total_s": 90.49,
+      "wall_s": 90.55,
+      "speedup_x": 2.06,
+      "ultratex_speedup_x": 2.43,
+      "pixal3d_s": 25.04,
+      "ultratex_s": 65.44,
+      "prep_mesh_s": 3.15,
+      "render_normals_s": 0.095,
+      "vae_enc_s": 7.27,
+      "dit_load_s": 4.87,
+      "albedo_diff_s": 33.64,
+      "mr_diff_s": 8.80,
+      "vae_dec_s": 6.09,
+      "bake_4k_s": 0.145,
+      "glb_write_s": 0.957,
+      "out_tris": 180000,
+      "out_verts": 115587,
+      "peak_blood3d_vram_mb": 14926.0,
+      "peak_sys_vram_mb": 17051.8,
+      "min_free_vram_buffer_mb": 3412.2,
+      "min_free_vram_buffer_gb": 3.33,
+      "optimizations_applied": [
+        "Bank-conflict-free XOR-swizzled Wave32 FULL-INT8 WMMA SageAttention (66.5 ms vs 151.0 ms BF16 SDPA, 63.1 TOPS, cos_sim=0.999971)",
+        "Pure-Blood First-Block Residual Caching (FBCache, max 1 consecutive skip, always full first 2 + last 2 steps)",
+        "Dual-Resolution PBR (1024px 12-step Albedo + 640px 8-step MR)",
+        "Zero-copy mmap read-only pinned async DMA Single-Block streaming (27.4 GB/s PCIe 4.0 x16, 0 MB extra host RAM, >= 3.33 GB free desktop VRAM buffer)"
+      ]
+    }
+  },
+  "wave32_hip_kernel_benchmarks": [
+    {
+      "bench": "Wave32 FULL-INT8 WMMA SageAttention (32x16000x128, XOR-swizzled)",
+      "baseline_ms": 151.04,
+      "pure_blood_hip_ms": 66.51,
+      "speedup_x": 2.27,
+      "parity": "cos_sim=0.999971, mae=0.00011"
+    },
+    {
+      "bench": "UV Rasterization (149K tris @ 4K)",
+      "baseline_ms": 2337.47,
+      "pure_blood_hip_ms": 2.47,
+      "speedup_x": 944.9,
+      "parity": "cov=100.000%, err=2.0e-07"
+    },
+    {
+      "bench": "JFA Texture Fill (4096x4096x4)",
+      "baseline_ms": 686.53,
+      "pure_blood_hip_ms": 5.04,
+      "speedup_x": 136.12,
+      "parity": "max_diff=0.0e+00"
+    },
+    {
+      "bench": "UV Atlas Packing (120 charts, 64-bit bitmask)",
+      "baseline_ms": 706.23,
+      "pure_blood_hip_ms": 5.25,
+      "speedup_x": 134.6,
+      "parity": "exact"
+    },
+    {
+      "bench": "GLB Mesh Inspection (14.4 MB / 150K tris)",
+      "baseline_ms": 315.91,
+      "pure_blood_hip_ms": 2.61,
+      "speedup_x": 121.03,
+      "parity": "exact"
+    },
+    {
+      "bench": "Multi-View 4K UV Projection (6 views)",
+      "baseline_ms": 519.23,
+      "pure_blood_hip_ms": 25.75,
+      "speedup_x": 20.16,
+      "parity": "MAE=3.9e-08"
+    }
+  ]
+}

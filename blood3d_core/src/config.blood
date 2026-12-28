@@ -1,0 +1,311 @@
+namespace blood3d_core
+
+// Configuration, 2D/3D Presets, and Core Data Models for the Blood 3D Engine.
+// Replaces Rust comfyui-core/{config,models,presets}.rs + Python QUALITY_PRESETS.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StudioConfig {
+    pub comfy_url: str = "http://127.0.0.1:8188"
+    pub dashboard_url: str = "http://127.0.0.1:8090"
+    pub qwen_url: str = "http://127.0.0.1:8081"
+    pub comfy_dir: str = "./ComfyUI"
+    pub onnx_models_dir: str = "./models/onnx"
+    pub dashboard_static_dir: str = "./static"
+}
+
+pub fn StudioConfig.from_env() -> StudioConfig needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let comfy_url = std.sys.Env.var("COMFYUI_URL") ?? "http://127.0.0.1:8188"
+    let dashboard_url = std.sys.Env.var("DASHBOARD_URL") ?? "http://127.0.0.1:8090"
+    let qwen_url = std.sys.Env.var("QWEN_URL") ?? "http://127.0.0.1:8081"
+    let comfy_dir = std.sys.Env.var("COMFYUI_DIR") ?? "${home}/Documents/coding/ComfyUI"
+    let onnx_dir = std.sys.Env.var("BLOOD3D_ONNX_DIR") ?? "${home}/.local/share/blood3d/onnx"
+    let static_dir = std.sys.Env.var("BLOOD3D_STATIC_DIR") ?? "${home}/.local/share/blood3d/static"
+    StudioConfig {
+        comfy_url: move comfy_url,
+        dashboard_url: move dashboard_url,
+        qwen_url: move qwen_url,
+        comfy_dir: move comfy_dir,
+        onnx_models_dir: move onnx_dir,
+        dashboard_static_dir: move static_dir,
+    }
+}
+
+pub fn StudioConfig.output_dir(c: StudioConfig) -> str { "${c.comfy_dir}/output" }
+pub fn StudioConfig.input_dir(c: StudioConfig) -> str { "${c.comfy_dir}/input" }
+pub fn StudioConfig.loras_dir(c: StudioConfig) -> str { "${c.comfy_dir}/models/loras" }
+pub fn StudioConfig.embeddings_dir(c: StudioConfig) -> str { "${c.comfy_dir}/models/embeddings" }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QualityPreset {
+    pub id: str
+    pub label: str
+    pub description: str
+    pub upsample_res: u64
+    pub structure_steps: u64
+    pub shape_steps: u64
+    pub upsample_steps: u64
+    pub texture_steps: u64
+    pub remesh_res: u64
+    pub target_tris: u64
+    pub texture_size: u64
+    pub bake_normal: bool
+    pub bake_ao: bool
+    pub ao_samples: u64
+    pub crease_angle: f64
+    pub refine_geometry: bool
+    pub texturer: str
+    pub ultratex_view_res: u64
+    pub ultratex_albedo_steps: u64
+    pub ultratex_use_distill: bool
+    pub ultratex_hd_face: bool
+    pub clean_3d_preprocess: bool
+    pub prefer_precision: str
+    pub infer_multiview: bool
+}
+
+pub fn quality_preset_by_id(id: str) -> QualityPreset {
+    if id == "fast" {
+        return QualityPreset {
+            id: "fast",
+            label: "Fast Prototype",
+            description: "1024^3 cascade · 15K tris · 1024px PBR (fast game blockout)",
+            upsample_res: 1024u64, structure_steps: 10u64, shape_steps: 12u64,
+            upsample_steps: 10u64, texture_steps: 10u64, remesh_res: 384u64,
+            target_tris: 15000u64, texture_size: 1024u64,
+            bake_normal: true, bake_ao: false, ao_samples: 32u64, crease_angle: 180.0,
+            refine_geometry: false, texturer: "voxel",
+            ultratex_view_res: 1024u64, ultratex_albedo_steps: 10u64, ultratex_use_distill: false,
+            ultratex_hd_face: false, clean_3d_preprocess: false, prefer_precision: "int8_convrot",
+            infer_multiview: false,
+        }
+    }
+    if id == "game_prop" {
+        return QualityPreset {
+            id: "game_prop",
+            label: "Game Prop",
+            description: "1024^3 cascade · 35K tris · 2048px PBR + Normal + AO",
+            upsample_res: 1024u64, structure_steps: 12u64, shape_steps: 16u64,
+            upsample_steps: 12u64, texture_steps: 12u64, remesh_res: 512u64,
+            target_tris: 35000u64, texture_size: 2048u64,
+            bake_normal: true, bake_ao: true, ao_samples: 48u64, crease_angle: 180.0,
+            refine_geometry: false, texturer: "voxel",
+            ultratex_view_res: 1024u64, ultratex_albedo_steps: 12u64, ultratex_use_distill: false,
+            ultratex_hd_face: false, clean_3d_preprocess: false, prefer_precision: "int8_convrot",
+            infer_multiview: false,
+        }
+    }
+    if id == "hero" {
+        return QualityPreset {
+            id: "hero",
+            label: "Hero Asset",
+            description: "1536^3 cascade · 100K tris · 4096px PBR + Normal + AO",
+            upsample_res: 1536u64, structure_steps: 12u64, shape_steps: 20u64,
+            upsample_steps: 12u64, texture_steps: 12u64, remesh_res: 768u64,
+            target_tris: 100000u64, texture_size: 4096u64,
+            bake_normal: true, bake_ao: true, ao_samples: 64u64, crease_angle: 180.0,
+            refine_geometry: false, texturer: "voxel",
+            ultratex_view_res: 1024u64, ultratex_albedo_steps: 14u64, ultratex_use_distill: false,
+            ultratex_hd_face: false, clean_3d_preprocess: false, prefer_precision: "bf16",
+            infer_multiview: false,
+        }
+    }
+    if id == "ultra" {
+        return QualityPreset {
+            id: "ultra",
+            label: "Ultra (BF16 1536^3)",
+            description: "1536^3 BF16 · 16/24/16/16 steps · 1024 Remesh · 120K QEM · 4K PBR+Normal+AO",
+            upsample_res: 1536u64, structure_steps: 16u64, shape_steps: 24u64,
+            upsample_steps: 16u64, texture_steps: 16u64, remesh_res: 1024u64,
+            target_tris: 120000u64, texture_size: 4096u64,
+            bake_normal: true, bake_ao: true, ao_samples: 64u64, crease_angle: 180.0,
+            refine_geometry: false, texturer: "voxel",
+            ultratex_view_res: 1024u64, ultratex_albedo_steps: 14u64, ultratex_use_distill: false,
+            ultratex_hd_face: false, clean_3d_preprocess: false, prefer_precision: "bf16",
+            infer_multiview: false,
+        }
+    }
+    if id == "studio_max" {
+        return QualityPreset {
+            id: "studio_max",
+            label: "Studio MAX (Blood 4-View Infer + D3D-v3 1024^3 + UltraTex 4K)",
+            description: "Blood Character Infer -> 4-View T-Pose -> Pixal3D MultiView BF16 -> Direct3D-v3 1024^3 -> Blood-ROCm 4K UltraTex PBR",
+            upsample_res: 1024u64, structure_steps: 16u64, shape_steps: 24u64,
+            upsample_steps: 16u64, texture_steps: 12u64, remesh_res: 768u64,
+            target_tris: 150000u64, texture_size: 4096u64,
+            bake_normal: false, bake_ao: false, ao_samples: 64u64, crease_angle: 180.0,
+            refine_geometry: true, texturer: "ultratex",
+            ultratex_view_res: 1024u64, ultratex_albedo_steps: 16u64, ultratex_use_distill: false,
+            ultratex_hd_face: true, clean_3d_preprocess: true, prefer_precision: "bf16",
+            infer_multiview: true,
+        }
+    }
+    // Default: studio_aaa — Blood 4-View Character Inference + Pixal3D Multi-View + Blood-ROCm 4K UltraTex PBR!
+    QualityPreset {
+        id: "studio_aaa",
+        label: "Studio AAA (Blood 4-View Infer + Pixal3D MV + Blood-ROCm 4K UltraTex)",
+        description: "Blood Qwen4-VL Character Detail Inference -> 4-View Orthographic T-Pose -> Pixal3D Multi-View -> Blood-ROCm 4K UltraTex PBR + HD Face",
+        upsample_res: 1024u64, structure_steps: 14u64, shape_steps: 18u64,
+        upsample_steps: 12u64, texture_steps: 10u64, remesh_res: 512u64,
+        target_tris: 150000u64, texture_size: 4096u64,
+        bake_normal: false, bake_ao: false, ao_samples: 48u64, crease_angle: 180.0,
+        refine_geometry: false, texturer: "ultratex",
+        ultratex_view_res: 1024u64, ultratex_albedo_steps: 14u64, ultratex_use_distill: false,
+        ultratex_hd_face: true, clean_3d_preprocess: true, prefer_precision: "int8_convrot",
+        infer_multiview: true,
+    }
+}
+
+pub fn all_quality_presets() -> Vec<QualityPreset> {
+    [
+        quality_preset_by_id("fast"),
+        quality_preset_by_id("game_prop"),
+        quality_preset_by_id("hero"),
+        quality_preset_by_id("ultra"),
+        quality_preset_by_id("studio_aaa"),
+        quality_preset_by_id("studio_max"),
+    ]
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActiveLora {
+    pub name: str
+    pub enabled: bool = true
+    pub strength_model: f64 = 1.0
+    pub strength_clip: f64 = 1.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Gen2DParams {
+    pub prompt: str = ""
+    pub negative_prompt: str = ""
+    pub backend: str = "diffusion_unet"  // "diffusion_unet" | "checkpoint"
+    pub unet_name: str = "z_image_turbo_int8_convrot.safetensors"
+    pub checkpoint_name: str = ""
+    pub clip_name: str = "qwen_3_4b_fp8_mixed.safetensors"
+    pub clip_type: str = "lumina2"
+    pub vae_name: str = "ae.safetensors"
+    pub use_aura_shift: bool = true
+    pub shift: f64 = 3.0
+    pub width: u64 = 1024u64
+    pub height: u64 = 1024u64
+    pub steps: u64 = 8u64
+    pub cfg: f64 = 1.0
+    pub sampler_name: str = "res_multistep"
+    pub scheduler: str = "simple"
+    pub denoise: f64 = 1.0
+    pub batch_size: u64 = 1u64
+    pub seed: u64 = 0u64
+    pub randomize_seed: bool = true
+    pub init_image_path: Option<str> = .None
+    pub loras: Vec<ActiveLora> = []
+    pub filename_prefix: str = "studio/blood"
+}
+
+pub fn apply_preset_2d(mut p: Gen2DParams, preset_id: str) {
+    if preset_id == "z_turbo_quality" {
+        p.steps = 12u64
+        p.cfg = 1.0
+        p.width = 1024u64
+        p.height = 1024u64
+    } else if preset_id == "z_turbo_portrait" {
+        p.steps = 10u64
+        p.cfg = 1.0
+        p.width = 896u64
+        p.height = 1152u64
+    } else if preset_id == "z_turbo_landscape" {
+        p.steps = 10u64
+        p.cfg = 1.0
+        p.width = 1152u64
+        p.height = 896u64
+    } else if preset_id == "flux2_klein_int8" {
+        p.unet_name = "flux-2-klein-base-9b_int8_convrot.safetensors"
+        p.clip_name = "qwen_3_8b_fp8mixed.safetensors"
+        p.clip_type = "flux2"
+        p.vae_name = "ultratex_flux2_vae_fp32.safetensors"
+        p.use_aura_shift = false
+        p.steps = 12u64
+        p.cfg = 2.8
+        p.sampler_name = "euler"
+        p.scheduler = "simple"
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Gen3DRequest {
+    pub mode: str = "auto"
+    pub prompt: str = ""
+    pub image_path: Option<str> = .None
+    pub reference_paths: Vec<str> = []
+    pub sheet_path: Option<str> = .None
+    pub sheet_order: Option<Vec<str>> = .None
+    pub views: Option<Map<str, str>> = .None
+    pub mirror_missing_side: bool = true
+    pub multiview_fov: f64 = 20.0
+    pub engine: str = "pixal3d"
+    pub precision: str = "auto"
+    pub quality: str = "studio_aaa"
+    pub target_tris: Option<u64> = .None
+    pub texture_size: Option<u64> = .None
+    pub texturer: Option<str> = .None
+    pub clean_3d_preprocess: Option<bool> = .None
+    pub infer_multiview: Option<bool> = .None
+    pub rig_pose: str = "a_pose"
+    pub style: str = ""
+    pub refine_geometry: Option<bool> = .None
+    pub seed: Option<i64> = .None
+    pub name: Option<str> = .None
+    pub enhance_prompt: bool = true
+    pub remove_bg: bool = true
+    pub auto_manage_vram: bool = true
+    pub restore_qwen: bool = false
+    pub wait: bool = true
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SubjectAnalysis {
+    pub subject_kind: str = "full_body"
+    pub enable_hd_face: bool = true
+    pub target_y: f64 = 0.28
+    pub distance: f64 = 0.82
+    pub has_face_box: bool = false
+    pub face_x0: f64 = 0.0
+    pub face_y0: f64 = 0.0
+    pub face_x1: f64 = 0.0
+    pub face_y1: f64 = 0.0
+    pub has_head_box: bool = false
+    pub head_x0: f64 = 0.0
+    pub head_y0: f64 = 0.0
+    pub head_x1: f64 = 0.0
+    pub head_y1: f64 = 0.0
+    pub fg_x0: f64 = 0.0
+    pub fg_y0: f64 = 0.0
+    pub fg_x1: f64 = 1.0
+    pub fg_y1: f64 = 1.0
+    pub face_conf: f64 = 0.0
+    pub head_conf: f64 = 0.0
+    pub face_h_rel: f64 = 0.14
+    pub stage0_width: u64 = 960u64
+    pub stage0_height: u64 = 960u64
+    pub reason: str = ""
+    pub is_real_photo: bool = false
+    pub should_run_stage0: bool = true
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InferredCharacterSpec {
+    pub inferred: bool = false
+    pub subject_summary: str = ""
+    pub inferred_art_style: str = ""
+    pub target_3d_style: str = ""
+    pub material_finish: str = ""
+    pub proportions_style: str = ""
+    pub style_negative: str = ""
+    pub front_details: str = ""
+    pub back_details: str = ""
+    pub side_details: str = ""
+    pub has_tail: bool = false
+    pub has_wings: bool = false
+    pub has_ears_or_antennae: bool = false
+    pub footwear_note: str = ""
+}

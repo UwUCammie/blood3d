@@ -1,0 +1,1171 @@
+namespace blood_ultratex
+
+// 100% Pure-Blood + AMD RDNA 3 (gfx1100 Wave32 HIP) UltraTex 4K PBR Painter!
+// Zero-Thrash Sequential Pipeline (Peak VRAM <= ~11.4 GB, CPU RAM < 300 MB, ZERO Python/PyTorch!):
+//   Phase 1: Wave32 HIP 6-View World-Normal + Depth + Mask Render (< 15 ms!)
+//   Phase 2: Pure-Blood UltraTex Flux2 VAE Encode (6 normals + front/side refs + black bg -> FREE VAE!)
+//   Phase 3: Single FLUX.2-Klein 9B INT8 ConvRot Load (~8.8 GB):
+//            - Attach Albedo BF16 LoRA Bypass (~225 MB) -> Masked 6-View Sample -> Detach/Free
+//            - Attach Metallic/Roughness BF16 LoRA Bypass (~225 MB) -> Masked 6-View Sample -> Detach/Free
+//            - Free FLUX.2-9B!
+//   Phase 4: Pure-Blood UltraTex Flux2 VAE Decode (6 Albedo + 6 MR views -> FREE VAE!)
+//   Phase 5: Wave32 HIP 4K UV Rasterizer (2.47 ms) + 6-View Projection (25.75 ms) + JFA Fill (5.04 ms)
+//            + Pure-Blood Binary glTF 2.0 (.glb) Writer!
+
+pub struct UltraTexConfig {
+    pub front_ref_path: str,
+    pub right_ref_path: str, // optional (empty = none)
+    pub back_ref_path: str,  // optional
+    pub left_ref_path: str,  // optional
+    pub view_res: i32,       // default 768 or 1024
+    pub tex_res: i32,        // default 4096
+    pub target_tris: u64,    // default 90000
+    pub albedo_steps: i32,   // default 12
+    pub mr_steps: i32,       // default 8
+    pub seed: u64,
+    pub out_glb_path: str,
+    pub debug_dir: str,      // optional: saves normal sheet + albedo/mr sheets + 4K PNGs!
+}
+
+@derive(Copy, Show)
+struct OrbitCam {
+    eye_x: f32, eye_y: f32, eye_z: f32,
+    rx: f32, ry: f32, rz: f32,
+    ux: f32, uy: f32, uz: f32,
+    fx: f32, fy: f32, fz: f32, // unit look direction (target - eye)
+    tan_half_fov: f32,
+}
+
+priv fn ut_now_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000.0
+}
+
+priv fn ut_track_vram(mut peak: f64) needs { pf_cuda.CudaApi } {
+    let cur = pf_cuda.vram_used_mb()
+    if cur > peak { peak = cur }
+}
+
+priv fn ut_upload_f32(dst: pf_cuda.GpuSlice, vals: [f32]) needs { pf_cuda.CudaApi } fails { UltraTexError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(std.f32.to_bits(vals[i])) }
+    try { pf_cuda.copy_h2d_bytes(dst, b.view_of())? } catch { e => fail .Cuda(move e) }
+}
+
+priv fn ut_upload_i32(dst: pf_cuda.GpuSlice, vals: [i32]) needs { pf_cuda.CudaApi } fails { UltraTexError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(vals[i].to_u32()) }
+    try { pf_cuda.copy_h2d_bytes(dst, b.view_of())? } catch { e => fail .Cuda(move e) }
+}
+
+priv fn ut_upload_i64_from_i32(dst: pf_cuda.GpuSlice, vals: [i32]) needs { pf_cuda.CudaApi } fails { UltraTexError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    for i in 0u64..vals.len() {
+        let v = vals[i].to_i64().to_u64()
+        b.push_u64_le(v)
+    }
+    try { pf_cuda.copy_h2d_bytes(dst, b.view_of())? } catch { e => fail .Cuda(move e) }
+}
+
+@overflow(wrap)
+priv fn ut_splitmix64(mut s: u64) -> u64 {
+    s = s + 0x9E3779B97F4A7C15u64
+    let z = s
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn ut_gaussian_f32_bytes(seed: u64, count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(count * 4u64)
+    let st = seed ^ 0xCAFEBABE12345678u64
+    let i: u64 = 0u64
+    while i < count {
+        let r1 = ut_splitmix64(mut st)
+        let r2 = ut_splitmix64(mut st)
+        let u1 = ((r1 >> 11u64).to_f64() + 0.5) / 9007199254740992.0
+        let u2 = ((r2 >> 11u64).to_f64() + 0.5) / 9007199254740992.0
+        let mag = std.f64.sqrt(-2.0 * std.f64.ln(u1))
+        let ang = 6.28318530717958647692 * u2
+        b.push_u32_le(std.f32.to_bits((mag * std.f64.cos(ang)).to_f32()))
+        i += 1u64
+        if i < count {
+            b.push_u32_le(std.f32.to_bits((mag * std.f64.sin(ang)).to_f32()))
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Exact ComfyUI `CreateCameraOrbit(mesh, count=4, yaw=360, poles="top and bottom")` -> 6 cameras:
+///   [0:front (+Z), 1:right (+X), 2:back (-Z), 3:left (-X), 4:top (+Y), 5:bottom (-Y)]!
+priv fn build_ultratex_6_cameras(verts: [f32]) -> Vec<OrbitCam> {
+    let nv = verts.len() / 3u64
+    let mnx = verts[0u64]; let mny = verts[1u64]; let mnz = verts[2u64]
+    let mxx = mnx; let mxy = mny; let mxz = mnz
+    for i in 1u64..nv {
+        let x = verts[i * 3u64]; let y = verts[i * 3u64 + 1u64]; let z = verts[i * 3u64 + 2u64]
+        if x < mnx { mnx = x }; if y < mny { mny = y }; if z < mnz { mnz = z }
+        if x > mxx { mxx = x }; if y > mxy { mxy = y }; if z > mxz { mxz = z }
+    }
+    let cx = (mnx + mxx) * 0.5f32
+    let cy = (mny + mxy) * 0.5f32
+    let cz = (mnz + mxz) * 0.5f32
+    let max_r2 = 1e-6f32
+    for i in 0u64..nv {
+        let dx = verts[i * 3u64] - cx
+        let dy = verts[i * 3u64 + 1u64] - cy
+        let dz = verts[i * 3u64 + 2u64] - cz
+        let r2 = dx * dx + dy * dy + dz * dz
+        if r2 > max_r2 { max_r2 = r2 }
+    }
+    let diam = 2.0 * std.f64.sqrt(max_r2.to_f64())
+    let half_fov = 17.5 * 0.017453292519943295 // 35 deg / 2
+    let dist = (0.5 / std.f64.sin(half_fov) * diam).to_f32()
+    let tan_hf = std.f64.tan(half_fov).to_f32()
+
+    // 0:front, 1:right, 2:back, 3:left, 4:top, 5:bottom
+    [
+        OrbitCam { eye_x: cx, eye_y: cy, eye_z: cz + dist, rx: 1.0f32, ry: 0.0f32, rz: 0.0f32, ux: 0.0f32, uy: 1.0f32, uz: 0.0f32, fx: 0.0f32, fy: 0.0f32, fz: -1.0f32, tan_half_fov: tan_hf },
+        OrbitCam { eye_x: cx + dist, eye_y: cy, eye_z: cz, rx: 0.0f32, ry: 0.0f32, rz: -1.0f32, ux: 0.0f32, uy: 1.0f32, uz: 0.0f32, fx: -1.0f32, fy: 0.0f32, fz: 0.0f32, tan_half_fov: tan_hf },
+        OrbitCam { eye_x: cx, eye_y: cy, eye_z: cz - dist, rx: -1.0f32, ry: 0.0f32, rz: 0.0f32, ux: 0.0f32, uy: 1.0f32, uz: 0.0f32, fx: 0.0f32, fy: 0.0f32, fz: 1.0f32, tan_half_fov: tan_hf },
+        OrbitCam { eye_x: cx - dist, eye_y: cy, eye_z: cz, rx: 0.0f32, ry: 0.0f32, rz: 1.0f32, ux: 0.0f32, uy: 1.0f32, uz: 0.0f32, fx: 1.0f32, fy: 0.0f32, fz: 0.0f32, tan_half_fov: tan_hf },
+        OrbitCam { eye_x: cx, eye_y: cy + dist, eye_z: cz, rx: 1.0f32, ry: 0.0f32, rz: 0.0f32, ux: 0.0f32, uy: 0.0f32, uz: -1.0f32, fx: 0.0f32, fy: -1.0f32, fz: 0.0f32, tan_half_fov: tan_hf },
+        OrbitCam { eye_x: cx, eye_y: cy - dist, eye_z: cz, rx: -1.0f32, ry: 0.0f32, rz: 0.0f32, ux: 0.0f32, uy: 0.0f32, uz: -1.0f32, fx: 0.0f32, fy: 1.0f32, fz: 0.0f32, tan_half_fov: tan_hf },
+    ]
+}
+
+priv fn view_grid_pos(vi: u64) -> (i32, i32) {
+    // Exact VIEW_GRID = [(0,0), (0,2), (1,0), (0,1), (1,1), (1,2)]
+    if vi == 0u64 { (0i32, 0i32) }
+    else if vi == 1u64 { (0i32, 2i32) }
+    else if vi == 2u64 { (1i32, 0i32) }
+    else if vi == 3u64 { (0i32, 1i32) }
+    else if vi == 4u64 { (1i32, 1i32) }
+    else { (1i32, 2i32) }
+}
+
+/// Exact ComfyUI `foreground_tokens(mask, vh, vw)` -> `[vh * vw]` bool flags (any coverage + 1-token dilation right/down).
+priv fn compute_view_fg_mask(mask_u8: [u8], img_res: i32, vh: i32, vw: i32) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity((vh * vw).to_u64())
+    for _ in 0u64..((vh * vw).to_u64()) { raw.push(0u8) }
+    let step = img_res / vh
+    for ty in 0i32..vh {
+        for tx in 0i32..vw {
+            let hit = false
+            for dy in 0i32..step {
+                let py = ty * step + dy
+                for dx in 0i32..step {
+                    let px = tx * step + dx
+                    if mask_u8[(py * img_res + px).to_u64()] > 0u8 { hit = true; break }
+                }
+                if hit { break }
+            }
+            if hit { raw[(ty * vw + tx).to_u64()] = 1u8 }
+        }
+    }
+    // MaxPool2d(2, stride=1) with pad (left=1, top=1)
+    let dil: Vec<u8> = Vec.with_capacity((vh * vw).to_u64())
+    for ty in 0i32..vh {
+        for tx in 0i32..vw {
+            let v = raw[(ty * vw + tx).to_u64()] != 0u8
+                || (tx > 0i32 && raw[(ty * vw + tx - 1i32).to_u64()] != 0u8)
+                || (ty > 0i32 && raw[((ty - 1i32) * vw + tx).to_u64()] != 0u8)
+                || (tx > 0i32 && ty > 0i32 && raw[((ty - 1i32) * vw + tx - 1i32).to_u64()] != 0u8)
+            dil.push(if v { 1u8 } else { 0u8 })
+        }
+    }
+    dil
+}
+
+/// Packs 6 individual view latents `[vh * vw * 128 * 2]` bytes into the 2x3 VIEW_GRID atlas `[2*vh, 3*vw, 128]` BF16!
+priv fn views_latents_to_grid_bytes(views: [Vec<u8>], vh: i32, vw: i32) -> Vec<u8> {
+    let gh = 2i32 * vh
+    let gw = 3i32 * vw
+    let tok_b = 128u64 * 2u64
+    let out: Vec<u8> = Vec.with_capacity((gh * gw).to_u64() * tok_b)
+    for _ in 0u64..((gh * gw).to_u64() * tok_b) { out.push(0u8) }
+    for vi in 0u64..6u64 {
+        let (gr, gc) = view_grid_pos(vi)
+        let src: view Vec<u8> = views[vi]
+        for y in 0i32..vh {
+            let gy = gr * vh + y
+            for x in 0i32..vw {
+                let gx = gc * vw + x
+                let s_off = (y * vw + x).to_u64() * tok_b
+                let d_off = (gy * gw + gx).to_u64() * tok_b
+                for k in 0u64..tok_b { out[d_off + k] = src[s_off + k] }
+            }
+        }
+    }
+    out
+}
+
+/// Unpacks 2x3 VIEW_GRID atlas `[2*vh, 3*vw, 128]` BF16 bytes back into 6 individual `[vh*vw*128*2]` view latents!
+priv fn grid_bytes_to_views_latents(grid: [u8], vh: i32, vw: i32) -> Vec<Vec<u8>> {
+    let gw = 3i32 * vw
+    let tok_b = 128u64 * 2u64
+    let out: Vec<Vec<u8>> = []
+    for vi in 0u64..6u64 {
+        let (gr, gc) = view_grid_pos(vi)
+        let vbuf: Vec<u8> = Vec.with_capacity((vh * vw).to_u64() * tok_b)
+        for y in 0i32..vh {
+            let gy = gr * vh + y
+            for x in 0i32..vw {
+                let gx = gc * vw + x
+                let s_off = (gy * gw + gx).to_u64() * tok_b
+                for k in 0u64..tok_b { vbuf.push(grid[s_off + k]) }
+            }
+        }
+        out.push(move vbuf)
+    }
+    out
+}
+
+/// Loads a reference view PNG, extracts razor-sharp foreground matte with Pure-Blood GPU BiRefNet,
+/// and pads on WHITE (`bg=255`) to `[view_res, view_res, 3]`!
+priv fn load_ultratex_ref_white_birefnet(
+    br: view blood_vision.BiRefNetModel,
+    path: str,
+    view_res: i32,
+    stream: u64,
+) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs, pf_cuda.CudaApi } fails { UltraTexError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail .Io("failed reading ref: ${path}") }
+    let im: image.Image = try { image.decode(raw, image.Caps {})? } catch { _ => fail .Image("failed decoding ref: ${path}") }
+    let w = im.w.to_i32()
+    let h = im.h.to_i32()
+    let n_px = w.to_u64() * h.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity(n_px * 3u64)
+    let has_alpha = false
+    let amask: Vec<u8> = Vec.with_capacity(n_px)
+    for i in 0u64..n_px {
+        let a = im.pixels[i * 4u64 + 3u64]
+        if a < 250u8 { has_alpha = true }
+        amask.push(a)
+        rgb.push(im.pixels[i * 4u64])
+        rgb.push(im.pixels[i * 4u64 + 1u64])
+        rgb.push(im.pixels[i * 4u64 + 2u64])
+    }
+    let mask_v = if has_alpha {
+        move amask
+    } else {
+        try { blood_vision.run_birefnet_mask(br, rgb.view_of(), w, h, stream)? } catch { e => fail .Vision(move e) }
+    }
+    let sq_rgb = try { blood_vision.crop_to_mask_square(rgb.view_of(), mask_v.view_of(), w, h, view_res, 1.08, 255u8)? } catch { e => fail .Vision(move e) }
+    // Also transform the exact BiRefNet alpha mask into the same square crop (no studio flood-fill heuristic!)
+    let mask_rgb: Vec<u8> = Vec.with_capacity(n_px * 3u64)
+    for i in 0u64..n_px { let m = mask_v[i]; mask_rgb.push(m); mask_rgb.push(m); mask_rgb.push(m) }
+    let sq_m3 = try { blood_vision.crop_to_mask_square(mask_rgb.view_of(), mask_v.view_of(), w, h, view_res, 1.08, 0u8)? } catch { e => fail .Vision(move e) }
+    let sq_mask: Vec<u8> = Vec.with_capacity((view_res * view_res).to_u64())
+    for i in 0u64..((view_res * view_res).to_u64()) { sq_mask.push(if sq_m3[i * 3u64] > 32u8 { 255u8 } else { 0u8 }) }
+    (move sq_rgb, move sq_mask)
+}
+
+priv fn save_debug_png(path: str, rgb: [u8], w: i32, h: i32) needs { std.sys.Fs } fails { UltraTexError } {
+    let png = encode_rgb_png_bytes(rgb, w, h)?
+    try { std.sys.Fs.write(path, png)? } catch { std.sys.IoError { .. } => fail .Io("failed writing debug png: ${path}") }
+}
+
+priv fn ut_le_f32(b: [u8], byte_off: u64) -> f32 {
+    let u = b[byte_off].to_u32()
+        | (b[byte_off + 1u64].to_u32() << 8u32)
+        | (b[byte_off + 2u64].to_u32() << 16u32)
+        | (b[byte_off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(u)
+}
+
+/// Exact Pure-Blood port of ComfyUI `_fill_vertex_colors`:
+/// Welds coincident UV-seam vertices by 3D position, then diffuses known projected vertex colors
+/// ring-by-ring across 3D mesh edges until EVERY occluded/grazing vertex receives its exact local surface color!
+/// Eliminates ALL cross-chart 2D JFA black bleed in creases, under arms, hair, mouth, and wings!
+priv fn diffuse_vertex_colors_3d(
+    verts: [f32],
+    faces: [i32],
+    vnum_bytes: [u8],
+    vden_bytes: [u8],
+) -> (Vec<f32>, Vec<u8>) {
+    let nv = verts.len() / 3u64
+    let nf = faces.len() / 3u64
+    if nv == 0u64 { return ([], []) }
+
+    // 1. Group coincident UV-seam vertices into unique spatial vertex IDs g[vi]
+    let mnx = verts[0u64]; let mny = verts[1u64]; let mnz = verts[2u64]
+    let mxx = mnx; let mxy = mny; let mxz = mnz
+    for i in 1u64..nv {
+        let x = verts[i * 3u64]; let y = verts[i * 3u64 + 1u64]; let z = verts[i * 3u64 + 2u64]
+        if x < mnx { mnx = x }; if y < mny { mny = y }; if z < mnz { mnz = z }
+        if x > mxx { mxx = x }; if y > mxy { mxy = y }; if z > mxz { mxz = z }
+    }
+    let ext = std.f32.max(mxx - mnx, std.f32.max(mxy - mny, mxz - mnz))
+    let qscale = 100000.0 / (if ext < 1e-6f32 { 1.0 } else { ext.to_f64() })
+
+    let g_map: Map<u64, u64> = Map.new()
+    let v_to_g: Vec<u64> = Vec.with_capacity(nv)
+    let ng: u64 = 0u64
+    for i in 0u64..nv {
+        let qx = std.f64.floor(((verts[i * 3u64] - mnx).to_f64()) * qscale + 0.5).to_u64()
+        let qy = std.f64.floor(((verts[i * 3u64 + 1u64] - mny).to_f64()) * qscale + 0.5).to_u64()
+        let qz = std.f64.floor(((verts[i * 3u64 + 2u64] - mnz).to_f64()) * qscale + 0.5).to_u64()
+        let key = (qx << 42u64) | (qy << 21u64) | qz
+        if g_map.lookup(key) is .Some(gid) {
+            v_to_g.push(gid)
+        } else {
+            let gid = ng; ng += 1u64
+            g_map.insert(key, gid)
+            v_to_g.push(gid)
+        }
+    }
+
+    // 2. Accumulate seen vertex colors per unique spatial group
+    let g_r: Vec<f32> = Vec.with_capacity(ng)
+    let g_g: Vec<f32> = Vec.with_capacity(ng)
+    let g_b: Vec<f32> = Vec.with_capacity(ng)
+    let g_cnt: Vec<u32> = Vec.with_capacity(ng)
+    let g_known: Vec<u8> = Vec.with_capacity(ng)
+    for _ in 0u64..ng { g_r.push(0.0f32); g_g.push(0.0f32); g_b.push(0.0f32); g_cnt.push(0u32); g_known.push(0u8) }
+
+    for i in 0u64..nv {
+        let den = ut_le_f32(vden_bytes, i * 4u64)
+        if den > 1e-8f32 {
+            let inv = 1.0f32 / den
+            let r = std.f32.clamp(ut_le_f32(vnum_bytes, i * 12u64 + 0u64) * inv, 0.0f32, 1.0f32)
+            let g = std.f32.clamp(ut_le_f32(vnum_bytes, i * 12u64 + 4u64) * inv, 0.0f32, 1.0f32)
+            let b = std.f32.clamp(ut_le_f32(vnum_bytes, i * 12u64 + 8u64) * inv, 0.0f32, 1.0f32)
+            let gid = v_to_g[i]
+            g_r[gid] += r; g_g[gid] += g; g_b[gid] += b
+            g_cnt[gid] += 1u32
+        }
+    }
+    for gid in 0u64..ng {
+        if g_cnt[gid] > 0u32 {
+            let inv = 1.0f32 / g_cnt[gid].to_f32()
+            g_r[gid] *= inv; g_g[gid] *= inv; g_b[gid] *= inv
+            g_known[gid] = 1u8
+        }
+    }
+
+    // 3. Build CSR spatial edge adjacency & diffuse ring-by-ring across 3D mesh edges!
+    let deg: Vec<u64> = Vec.with_capacity(ng + 1u64)
+    for _ in 0u64..(ng + 1u64) { deg.push(0u64) }
+    for fi in 0u64..nf {
+        let a = v_to_g[faces[fi * 3u64 + 0u64].to_u64()]
+        let b = v_to_g[faces[fi * 3u64 + 1u64].to_u64()]
+        let c = v_to_g[faces[fi * 3u64 + 2u64].to_u64()]
+        deg[a + 1u64] += 2u64; deg[b + 1u64] += 2u64; deg[c + 1u64] += 2u64
+    }
+    for i in 1u64..(ng + 1u64) { deg[i] += deg[i - 1u64] }
+    let cur_p: Vec<u64> = Vec.with_capacity(ng)
+    for i in 0u64..ng { cur_p.push(deg[i]) }
+    let adj: Vec<u64> = Vec.with_capacity(deg[ng])
+    for _ in 0u64..deg[ng] { adj.push(0u64) }
+    for fi in 0u64..nf {
+        let a = v_to_g[faces[fi * 3u64 + 0u64].to_u64()]
+        let b = v_to_g[faces[fi * 3u64 + 1u64].to_u64()]
+        let c = v_to_g[faces[fi * 3u64 + 2u64].to_u64()]
+        adj[cur_p[a]] = b; cur_p[a] += 1u64; adj[cur_p[a]] = c; cur_p[a] += 1u64
+        adj[cur_p[b]] = a; cur_p[b] += 1u64; adj[cur_p[b]] = c; cur_p[b] += 1u64
+        adj[cur_p[c]] = a; cur_p[c] += 1u64; adj[cur_p[c]] = b; cur_p[c] += 1u64
+    }
+
+    let next_r: Vec<f32> = Vec.with_capacity(ng)
+    let next_g: Vec<f32> = Vec.with_capacity(ng)
+    let next_b: Vec<f32> = Vec.with_capacity(ng)
+    let next_k: Vec<u8> = Vec.with_capacity(ng)
+    for i in 0u64..ng { next_r.push(g_r[i]); next_g.push(g_g[i]); next_b.push(g_b[i]); next_k.push(g_known[i]) }
+
+    for _iter in 0i32..64i32 {
+        let added = 0u64
+        for gid in 0u64..ng {
+            if g_known[gid] != 0u8 { continue }
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let sc = 0u32
+            let s0 = deg[gid]; let s1 = deg[gid + 1u64]
+            for ei in s0..s1 {
+                let nb = adj[ei]
+                if g_known[nb] != 0u8 {
+                    sr += g_r[nb]; sg += g_g[nb]; sb += g_b[nb]; sc += 1u32
+                }
+            }
+            if sc > 0u32 {
+                let inv = 1.0f32 / sc.to_f32()
+                next_r[gid] = sr * inv; next_g[gid] = sg * inv; next_b[gid] = sb * inv
+                next_k[gid] = 1u8
+                added += 1u64
+            }
+        }
+        if added == 0u64 { break }
+        for gid in 0u64..ng {
+            if g_known[gid] == 0u8 && next_k[gid] != 0u8 {
+                g_r[gid] = next_r[gid]; g_g[gid] = next_g[gid]; g_b[gid] = next_b[gid]
+                g_known[gid] = 1u8
+            }
+        }
+    }
+
+    // 4. Scatter diffused spatial colors back to all UV-split mesh vertices
+    let out_col: Vec<f32> = Vec.with_capacity(nv * 3u64)
+    let out_known: Vec<u8> = Vec.with_capacity(nv)
+    for i in 0u64..nv {
+        let gid = v_to_g[i]
+        out_col.push(g_r[gid]); out_col.push(g_g[gid]); out_col.push(g_b[gid])
+        out_known.push(g_known[gid])
+    }
+    (move out_col, move out_known)
+}
+
+priv fn ut_downsample_rgb_u8(src: [u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((dw * dh * 3i32).to_u64())
+    let sx_scale = sw.to_f32() / dw.to_f32()
+    let sy_scale = sh.to_f32() / dh.to_f32()
+    for y in 0i32..dh {
+        let fy = (y.to_f32() + 0.5f32) * sy_scale - 0.5f32
+        let y0 = std.f32.floor(fy).to_i32()
+        let wy = fy - y0.to_f32()
+        let cy0 = if y0 < 0i32 { 0i32 } else if y0 >= sh { sh - 1i32 } else { y0 }
+        let cy1 = if y0 + 1i32 < 0i32 { 0i32 } else if y0 + 1i32 >= sh { sh - 1i32 } else { y0 + 1i32 }
+        for x in 0i32..dw {
+            let fx = (x.to_f32() + 0.5f32) * sx_scale - 0.5f32
+            let x0 = std.f32.floor(fx).to_i32()
+            let wx = fx - x0.to_f32()
+            let cx0 = if x0 < 0i32 { 0i32 } else if x0 >= sw { sw - 1i32 } else { x0 }
+            let cx1 = if x0 + 1i32 < 0i32 { 0i32 } else if x0 + 1i32 >= sw { sw - 1i32 } else { x0 + 1i32 }
+            let i00 = ((cy0 * sw + cx0) * 3i32).to_u64()
+            let i10 = ((cy0 * sw + cx1) * 3i32).to_u64()
+            let i01 = ((cy1 * sw + cx0) * 3i32).to_u64()
+            let i11 = ((cy1 * sw + cx1) * 3i32).to_u64()
+            let w00 = (1.0f32 - wx) * (1.0f32 - wy)
+            let w10 = wx * (1.0f32 - wy)
+            let w01 = (1.0f32 - wx) * wy
+            let w11 = wx * wy
+            for c in 0u64..3u64 {
+                let v = src[i00 + c].to_f32() * w00 + src[i10 + c].to_f32() * w10 + src[i01 + c].to_f32() * w01 + src[i11 + c].to_f32() * w11 + 0.5f32
+                let vi = if v < 0.0f32 { 0i32 } else if v > 255.0f32 { 255i32 } else { v.to_i32() }
+                out.push(vi.to_u8())
+            }
+        }
+    }
+    out
+}
+
+priv fn ut_downsample_u8(src: [u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((dw * dh).to_u64())
+    let sx_scale = sw.to_f32() / dw.to_f32()
+    let sy_scale = sh.to_f32() / dh.to_f32()
+    for y in 0i32..dh {
+        let fy = (y.to_f32() + 0.5f32) * sy_scale - 0.5f32
+        let y0 = std.f32.floor(fy).to_i32()
+        let wy = fy - y0.to_f32()
+        let cy0 = if y0 < 0i32 { 0i32 } else if y0 >= sh { sh - 1i32 } else { y0 }
+        let cy1 = if y0 + 1i32 < 0i32 { 0i32 } else if y0 + 1i32 >= sh { sh - 1i32 } else { y0 + 1i32 }
+        for x in 0i32..dw {
+            let fx = (x.to_f32() + 0.5f32) * sx_scale - 0.5f32
+            let x0 = std.f32.floor(fx).to_i32()
+            let wx = fx - x0.to_f32()
+            let cx0 = if x0 < 0i32 { 0i32 } else if x0 >= sw { sw - 1i32 } else { x0 }
+            let cx1 = if x0 + 1i32 < 0i32 { 0i32 } else if x0 + 1i32 >= sw { sw - 1i32 } else { x0 + 1i32 }
+            let v = src[(cy0 * sw + cx0).to_u64()].to_f32() * (1.0f32 - wx) * (1.0f32 - wy)
+                + src[(cy0 * sw + cx1).to_u64()].to_f32() * wx * (1.0f32 - wy)
+                + src[(cy1 * sw + cx0).to_u64()].to_f32() * (1.0f32 - wx) * wy
+                + src[(cy1 * sw + cx1).to_u64()].to_f32() * wx * wy + 0.5f32
+            let vi = if v < 0.0f32 { 0i32 } else if v > 255.0f32 { 255i32 } else { v.to_i32() }
+            out.push(vi.to_u8())
+        }
+    }
+    out
+}
+
+/// Runs the ENTIRE Pure-Blood UltraTex 4K PBR Texturing + GPU Baking + `.glb` Export Pipeline!
+pub fn run_ultratex_4k_pbr(
+    paths: UltraTexPaths,
+    raw_mesh: view blood_pixal3d.RawMesh3D,
+    cfg: UltraTexConfig,
+) -> UltraTexBenchStats needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, pf_cuda.CudaApi, blood3d_rocm.HipKernels } fails { UltraTexError } {
+    let t_all0 = ut_now_ms()
+    let gpu_info = try { pf_cuda.init_cuda()? } catch { e => fail .Cuda(move e) }
+    let tot_mb = pf_cuda.vram_total_bytes() / (1024u64 * 1024u64)
+    let free_mb = pf_cuda.vram_free_bytes() / (1024u64 * 1024u64)
+    let gpu_prof = pf_cuda.detect_gpu_profile(gpu_info, tot_mb, free_mb)
+    let stream = pf_cuda.compute_stream()
+    let peak_vram: f64 = pf_cuda.vram_used_mb()
+
+    // ========================================================================
+    // PHASE 0: Pure-Blood Mesh Cleanup, QEM Decimate, Smooth Normals & UV Unwrap+Pack!
+    // ========================================================================
+    let t_p0 = ut_now_ms()
+    let mesh = prepare_textured_mesh(raw_mesh, cfg.target_tris, 2048u64, stream)?
+    let cams = build_ultratex_6_cameras(mesh.verts.view_of())
+    let prep_mesh_ms = ut_now_ms() - t_p0
+
+    let vr = cfg.view_res
+    let vh = vr / 16i32
+    let vw = vr / 16i32
+    let gh = 2i32 * vh
+    let gw = 3i32 * vw
+    let n_full_tgt = gh * gw
+
+    // Dual-Resolution MR (auto-applied from Pure-Blood GPU profile: crisp 1024 Albedo + fast 768 MR!)
+    let mr_vr = if gpu_prof.dual_res_mr_cap > 0i32 && vr > gpu_prof.dual_res_mr_cap && (pf_cuda.debug_flags() & 8i32) == 0i32 {
+        gpu_prof.dual_res_mr_cap
+    } else { vr }
+    let dual_mr = mr_vr < vr
+    let mr_vh = mr_vr / 16i32
+    let mr_vw = mr_vr / 16i32
+    let mr_gh = 2i32 * mr_vh
+    let mr_gw = 3i32 * mr_vw
+    let mr_n_full_tgt = mr_gh * mr_gw
+
+    // ========================================================================
+    // PHASE 1: Wave32 HIP 6-View World-Normal + Mask + Depth Render (< 15 ms!)
+    // ========================================================================
+    let t_rn0 = ut_now_ms()
+    let norm_views_rgb: Vec<Vec<u8>> = []
+    let mask_views_u8: Vec<Vec<u8>> = []
+    let depth_views_bytes: Vec<Vec<u8>> = []
+    let mr_norm_views_rgb: Vec<Vec<u8>> = []
+    let mr_mask_views_u8: Vec<Vec<u8>> = []
+    let mr_depth_views_bytes: Vec<Vec<u8>> = []
+    {
+        let nv = mesh.verts.len() / 3u64
+        let nf = (mesh.faces.len() / 3u64).to_i32()
+        let v_pix = (vr * vr).to_u64()
+        let r_arena = try { pf_cuda.arena_create(nv * 32u64 + mesh.faces.len() * 4u64 + v_pix * 20u64 + 16u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move r_arena)
+        let d_verts = try { pf_cuda.arena_alloc(mut r_arena, mesh.verts.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_norms = try { pf_cuda.arena_alloc(mut r_arena, mesh.normals.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_faces = try { pf_cuda.arena_alloc(mut r_arena, mesh.faces.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_cam = try { pf_cuda.arena_alloc(mut r_arena, 16u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_zb = try { pf_cuda.arena_alloc(mut r_arena, v_pix * 8u64)? } catch { e => fail .Cuda(move e) }
+        let d_nrgb = try { pf_cuda.arena_alloc(mut r_arena, v_pix * 3u64)? } catch { e => fail .Cuda(move e) }
+        let d_msk = try { pf_cuda.arena_alloc(mut r_arena, v_pix)? } catch { e => fail .Cuda(move e) }
+        let d_dep = try { pf_cuda.arena_alloc(mut r_arena, v_pix * 4u64)? } catch { e => fail .Cuda(move e) }
+
+        ut_upload_f32(d_verts, mesh.verts.view_of())?
+        ut_upload_f32(d_norms, mesh.normals.view_of())?
+        ut_upload_i32(d_faces, mesh.faces.view_of())?
+
+        for vi in 0u64..6u64 {
+            let c = cams[vi]
+            let cam16: [f32; 16] = [
+                c.eye_x, c.eye_y, c.eye_z,
+                c.rx, c.ry, c.rz,
+                c.ux, c.uy, c.uz,
+                c.fx, c.fy, c.fz,
+                0.0f32, c.tan_half_fov, 1.0f32, 0.0f32, // flip_y_normal = 1.0 for UltraTex!
+            ]
+            ut_upload_f32(d_cam, cam16)?
+            try { pf_kernels.render_mesh_normals(d_verts, d_norms, d_faces, nf, d_cam, vr, d_zb, d_nrgb, d_msk, d_dep, stream)? } catch { e => fail .Kernel(move e) }
+            pf_cuda.sync()
+
+            let h_rgb: Vec<u8> = Vec.with_capacity(v_pix * 3u64); for _ in 0u64..(v_pix * 3u64) { h_rgb.push(0u8) }
+            let h_msk: Vec<u8> = Vec.with_capacity(v_pix); for _ in 0u64..v_pix { h_msk.push(0u8) }
+            let h_dep: Vec<u8> = Vec.with_capacity(v_pix * 4u64); for _ in 0u64..(v_pix * 4u64) { h_dep.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_rgb.items.slice_mut(0u64, v_pix * 3u64), d_nrgb)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_d2h_bytes(mut h_msk.items.slice_mut(0u64, v_pix), d_msk)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_d2h_bytes(mut h_dep.items.slice_mut(0u64, v_pix * 4u64), d_dep)? } catch { e => fail .Cuda(move e) }
+            if !cfg.debug_dir.is_empty() && (vi == 0u64 || vi == 1u64 || vi == 2u64 || vi == 3u64) {
+                save_debug_png("${cfg.debug_dir}/ut_normal_v${vi}.png", h_rgb.view_of(), vr, vr)?
+            }
+            norm_views_rgb.push(move h_rgb)
+            mask_views_u8.push(move h_msk)
+            depth_views_bytes.push(move h_dep)
+
+            if dual_mr {
+                let mpix = (mr_vr * mr_vr).to_u64()
+                try { pf_kernels.render_mesh_normals(d_verts, d_norms, d_faces, nf, d_cam, mr_vr, d_zb, d_nrgb, d_msk, d_dep, stream)? } catch { e => fail .Kernel(move e) }
+                pf_cuda.sync()
+                let m_rgb: Vec<u8> = Vec.with_capacity(mpix * 3u64); for _ in 0u64..(mpix * 3u64) { m_rgb.push(0u8) }
+                let m_msk: Vec<u8> = Vec.with_capacity(mpix); for _ in 0u64..mpix { m_msk.push(0u8) }
+                let m_dep: Vec<u8> = Vec.with_capacity(mpix * 4u64); for _ in 0u64..(mpix * 4u64) { m_dep.push(0u8) }
+                try { pf_cuda.copy_d2h_bytes(mut m_rgb.items.slice_mut(0u64, mpix * 3u64), pf_cuda.GpuSlice { ptr: d_nrgb.ptr, bytes: mpix * 3u64 })? } catch { e => fail .Cuda(move e) }
+                try { pf_cuda.copy_d2h_bytes(mut m_msk.items.slice_mut(0u64, mpix), pf_cuda.GpuSlice { ptr: d_msk.ptr, bytes: mpix })? } catch { e => fail .Cuda(move e) }
+                try { pf_cuda.copy_d2h_bytes(mut m_dep.items.slice_mut(0u64, mpix * 4u64), pf_cuda.GpuSlice { ptr: d_dep.ptr, bytes: mpix * 4u64 })? } catch { e => fail .Cuda(move e) }
+                mr_norm_views_rgb.push(move m_rgb)
+                mr_mask_views_u8.push(move m_msk)
+                mr_depth_views_bytes.push(move m_dep)
+            }
+        }
+    }
+    let render_normals_ms = ut_now_ms() - t_rn0
+
+    // ========================================================================
+    // PHASE 2: UltraTex Flux2 VAE Encode (6 normals + front/side refs + black bg) -> FREE VAE!
+    // ========================================================================
+    let t_ve0 = ut_now_ms()
+    // Collect target foreground mask on 2x3 VIEW_GRID
+    let grid_fg: Vec<u8> = Vec.with_capacity(n_full_tgt.to_u64())
+    for _ in 0u64..n_full_tgt.to_u64() { grid_fg.push(0u8) }
+    for vi in 0u64..6u64 {
+        let vm = compute_view_fg_mask(mask_views_u8[vi].view_of(), vr, vh, vw)
+        let (gr, gc) = view_grid_pos(vi)
+        for y in 0i32..vh {
+            for x in 0i32..vw {
+                grid_fg[((gr * vh + y) * gw + (gc * vw + x)).to_u64()] = vm[(y * vw + x).to_u64()]
+            }
+        }
+    }
+    let tgt_keep_idx: Vec<i32> = []
+    let img_tyx: Vec<f64> = []
+    for gy in 0i32..gh {
+        for gx in 0i32..gw {
+            let idx = gy * gw + gx
+            if grid_fg[idx.to_u64()] != 0u8 {
+                tgt_keep_idx.push(idx)
+                img_tyx.push(0.0); img_tyx.push(gy.to_f64()); img_tyx.push(gx.to_f64())
+            }
+        }
+    }
+
+    // Pre-extract ALL reference view mattes cleanly with Pure-Blood GPU BiRefNet (freed immediately before Flux2 VAE!)
+    let ref_paths: [str; 4] = [cfg.front_ref_path.clone(), cfg.right_ref_path.clone(), cfg.back_ref_path.clone(), cfg.left_ref_path.clone()]
+    let ref_rgbs: Vec<Vec<u8>> = []
+    let ref_msks: Vec<Vec<u8>> = []
+    let ref_vidx: Vec<u64> = []
+    {
+        let br = try { blood_vision.load_birefnet(blood_vision.default_birefnet_path())? } catch { e => fail .Vision(move e) }
+        defer blood_vision.destroy_birefnet(move br)
+        for rvi in 0u64..4u64 {
+            let rp = ref_paths[rvi]
+            if rp.is_empty() { continue }
+            let (r_rgb, r_msk) = load_ultratex_ref_white_birefnet(br, rp, vr, stream)?
+            if !cfg.debug_dir.is_empty() {
+                save_debug_png("${cfg.debug_dir}/ut_ref_v${rvi}.png", r_rgb.view_of(), vr, vr)?
+            }
+            ref_rgbs.push(move r_rgb)
+            ref_msks.push(move r_msk)
+            ref_vidx.push(rvi)
+        }
+    }
+
+    let mr_tgt_keep_idx: Vec<i32> = []
+    let mr_img_tyx: Vec<f64> = []
+    if dual_mr {
+        let mr_grid_fg: Vec<u8> = Vec.with_capacity(mr_n_full_tgt.to_u64())
+        for _ in 0u64..mr_n_full_tgt.to_u64() { mr_grid_fg.push(0u8) }
+        for vi in 0u64..6u64 {
+            let vm = compute_view_fg_mask(mr_mask_views_u8[vi].view_of(), mr_vr, mr_vh, mr_vw)
+            let (gr, gc) = view_grid_pos(vi)
+            for y in 0i32..mr_vh {
+                for x in 0i32..mr_vw {
+                    mr_grid_fg[((gr * mr_vh + y) * mr_gw + (gc * mr_vw + x)).to_u64()] = vm[(y * mr_vw + x).to_u64()]
+                }
+            }
+        }
+        for gy in 0i32..mr_gh {
+            for gx in 0i32..mr_gw {
+                let idx = gy * mr_gw + gx
+                if mr_grid_fg[idx.to_u64()] != 0u8 {
+                    mr_tgt_keep_idx.push(idx)
+                    mr_img_tyx.push(0.0); mr_img_tyx.push(gy.to_f64()); mr_img_tyx.push(gx.to_f64())
+                }
+            }
+        }
+    }
+
+    // Encode 6 normal views, black bg, and 1..4 reference views with UltraTex Flux2 VAE!
+    let bg_grid_bytes: Vec<u8> = []
+    let ref_tokens_bytes = std.bytes.Bytes.new()
+    let n_ref_kept: i32 = 0i32
+    let mr_bg_grid_bytes: Vec<u8> = []
+    let mr_ref_tokens_bytes = std.bytes.Bytes.new()
+    let mr_n_ref_kept: i32 = 0i32
+    {
+        let vae = try { pf_vae_next.load_flux2_vae(paths.ultratex_vae_ckpt)? } catch { e => fail .Vae(move e) }
+        defer pf_vae_next.destroy_flux2_vae(move vae)
+        let v_work = try { pf_cuda.arena_create(2048u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move v_work)
+        let v_io = try { pf_cuda.arena_create(32u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move v_io)
+        ut_track_vram(mut peak_vram)
+
+        let rgb_b = (vr * vr).to_u64() * 3u64
+        let lat_b = (vh * vw).to_u64() * 128u64 * 2u64
+        let tok_b = 128u64 * 2u64
+        let d_rgb = try { pf_cuda.arena_alloc(mut v_io, rgb_b)? } catch { e => fail .Cuda(move e) }
+        let d_lat = try { pf_cuda.arena_alloc(mut v_io, lat_b)? } catch { e => fail .Cuda(move e) }
+
+        // (a) Black background latent replicated across 2x3 VIEW_GRID
+        try { pf_cuda.memset_zero(d_rgb, rgb_b)? } catch { e => fail .Cuda(move e) }
+        try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut v_work, d_rgb, d_lat, 1i32, vr, vr, false)? } catch { e => fail .Vae(move e) }
+        pf_cuda.sync()
+        let bg_tile: Vec<u8> = Vec.with_capacity(lat_b); for _ in 0u64..lat_b { bg_tile.push(0u8) }
+        try { pf_cuda.copy_d2h_bytes(mut bg_tile.items.slice_mut(0u64, lat_b), d_lat)? } catch { e => fail .Cuda(move e) }
+        let bg_6: Vec<Vec<u8>> = [bg_tile.clone(), bg_tile.clone(), bg_tile.clone(), bg_tile.clone(), bg_tile.clone(), bg_tile.clone()]
+        bg_grid_bytes = views_latents_to_grid_bytes(bg_6.view_of(), vh, vw)
+
+        // (b) Normal atlas (ref 0: index = 10.0, masked by tgt_keep_idx!)
+        let norm_lats: Vec<Vec<u8>> = []
+        for vi in 0u64..6u64 {
+            try { pf_cuda.copy_h2d_bytes(d_rgb, norm_views_rgb[vi].view_of())? } catch { e => fail .Cuda(move e) }
+            try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut v_work, d_rgb, d_lat, 1i32, vr, vr, false)? } catch { e => fail .Vae(move e) }
+            pf_cuda.sync()
+            let hl: Vec<u8> = Vec.with_capacity(lat_b); for _ in 0u64..lat_b { hl.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut hl.items.slice_mut(0u64, lat_b), d_lat)? } catch { e => fail .Cuda(move e) }
+            norm_lats.push(move hl)
+        }
+        let norm_grid = views_latents_to_grid_bytes(norm_lats.view_of(), vh, vw)
+        for ki in 0u64..tgt_keep_idx.len() {
+            let tidx = tgt_keep_idx[ki]
+            let gy = tidx / gw
+            let gx = tidx % gw
+            let off = tidx.to_u64() * tok_b
+            ref_tokens_bytes.push_bytes(norm_grid.items.slice(off, off + tok_b))
+            img_tyx.push(10.0); img_tyx.push(gy.to_f64()); img_tyx.push(gx.to_f64())
+            n_ref_kept += 1i32
+        }
+
+        // (c) View references: front (view 0), optional right (view 1), back (view 2), left (view 3) -> ALL share index = 20.0!
+        for ri in 0u64..ref_vidx.len() {
+            let rvi = ref_vidx[ri]
+            try { pf_cuda.copy_h2d_bytes(d_rgb, ref_rgbs[ri].view_of())? } catch { e => fail .Cuda(move e) }
+            try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut v_work, d_rgb, d_lat, 1i32, vr, vr, false)? } catch { e => fail .Vae(move e) }
+            pf_cuda.sync()
+            let r_lat: Vec<u8> = Vec.with_capacity(lat_b); for _ in 0u64..lat_b { r_lat.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut r_lat.items.slice_mut(0u64, lat_b), d_lat)? } catch { e => fail .Cuda(move e) }
+
+            // Always use each reference view's own BiRefNet matte so side/back hair, antlers,
+            // ponytails, tails, and hooves are never clipped by slight normal-silhouette shifts!
+            let fg_m = compute_view_fg_mask(ref_msks[ri].view_of(), vr, vh, vw)
+            let (gr, gc) = view_grid_pos(rvi)
+            let h_off = (gr * vh).to_f64()
+            let w_off = (gc * vw).to_f64()
+            for y in 0i32..vh {
+                for x in 0i32..vw {
+                    let li = (y * vw + x).to_u64()
+                    if fg_m[li] != 0u8 {
+                        let off = li * tok_b
+                        ref_tokens_bytes.push_bytes(r_lat.items.slice(off, off + tok_b))
+                        img_tyx.push(20.0); img_tyx.push(h_off + y.to_f64()); img_tyx.push(w_off + x.to_f64())
+                        n_ref_kept += 1i32
+                    }
+                }
+            }
+        }
+
+        // (d) Dual-Resolution MR latents (encoded inside the SAME VAE session -> zero reload!)
+        if dual_mr {
+            let mr_rgb_b = (mr_vr * mr_vr).to_u64() * 3u64
+            let mr_lat_b = (mr_vh * mr_vw).to_u64() * 128u64 * 2u64
+            let d_mrgb = pf_cuda.GpuSlice { ptr: d_rgb.ptr, bytes: mr_rgb_b }
+            let d_mlat = pf_cuda.GpuSlice { ptr: d_lat.ptr, bytes: mr_lat_b }
+
+            try { pf_cuda.memset_zero(d_mrgb, mr_rgb_b)? } catch { e => fail .Cuda(move e) }
+            try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut v_work, d_mrgb, d_mlat, 1i32, mr_vr, mr_vr, false)? } catch { e => fail .Vae(move e) }
+            pf_cuda.sync()
+            let mbg_tile: Vec<u8> = Vec.with_capacity(mr_lat_b); for _ in 0u64..mr_lat_b { mbg_tile.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut mbg_tile.items.slice_mut(0u64, mr_lat_b), d_mlat)? } catch { e => fail .Cuda(move e) }
+            let mbg_6: Vec<Vec<u8>> = [mbg_tile.clone(), mbg_tile.clone(), mbg_tile.clone(), mbg_tile.clone(), mbg_tile.clone(), mbg_tile.clone()]
+            mr_bg_grid_bytes = views_latents_to_grid_bytes(mbg_6.view_of(), mr_vh, mr_vw)
+
+            let mr_nlats: Vec<Vec<u8>> = []
+            for vi in 0u64..6u64 {
+                try { pf_cuda.copy_h2d_bytes(d_mrgb, mr_norm_views_rgb[vi].view_of())? } catch { e => fail .Cuda(move e) }
+                try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut v_work, d_mrgb, d_mlat, 1i32, mr_vr, mr_vr, false)? } catch { e => fail .Vae(move e) }
+                pf_cuda.sync()
+                let hl: Vec<u8> = Vec.with_capacity(mr_lat_b); for _ in 0u64..mr_lat_b { hl.push(0u8) }
+                try { pf_cuda.copy_d2h_bytes(mut hl.items.slice_mut(0u64, mr_lat_b), d_mlat)? } catch { e => fail .Cuda(move e) }
+                mr_nlats.push(move hl)
+            }
+            let mr_norm_grid = views_latents_to_grid_bytes(mr_nlats.view_of(), mr_vh, mr_vw)
+            for ki in 0u64..mr_tgt_keep_idx.len() {
+                let tidx = mr_tgt_keep_idx[ki]
+                let gy = tidx / mr_gw
+                let gx = tidx % mr_gw
+                let off = tidx.to_u64() * tok_b
+                mr_ref_tokens_bytes.push_bytes(mr_norm_grid.items.slice(off, off + tok_b))
+                mr_img_tyx.push(10.0); mr_img_tyx.push(gy.to_f64()); mr_img_tyx.push(gx.to_f64())
+                mr_n_ref_kept += 1i32
+            }
+
+            for ri in 0u64..ref_vidx.len() {
+                let rvi = ref_vidx[ri]
+                let mr_rrgb = ut_downsample_rgb_u8(ref_rgbs[ri].view_of(), vr, vr, mr_vr, mr_vr)
+                let mr_rmsk = ut_downsample_u8(ref_msks[ri].view_of(), vr, vr, mr_vr, mr_vr)
+                try { pf_cuda.copy_h2d_bytes(d_mrgb, mr_rrgb.view_of())? } catch { e => fail .Cuda(move e) }
+                try { pf_vae_next.encode_rgb_u8_to_flux2_latents(vae, mut v_work, d_mrgb, d_mlat, 1i32, mr_vr, mr_vr, false)? } catch { e => fail .Vae(move e) }
+                pf_cuda.sync()
+                let r_lat: Vec<u8> = Vec.with_capacity(mr_lat_b); for _ in 0u64..mr_lat_b { r_lat.push(0u8) }
+                try { pf_cuda.copy_d2h_bytes(mut r_lat.items.slice_mut(0u64, mr_lat_b), d_mlat)? } catch { e => fail .Cuda(move e) }
+
+                let fg_m = compute_view_fg_mask(mr_rmsk.view_of(), mr_vr, mr_vh, mr_vw)
+                let (gr, gc) = view_grid_pos(rvi)
+                let h_off = (gr * mr_vh).to_f64()
+                let w_off = (gc * mr_vw).to_f64()
+                for y in 0i32..mr_vh {
+                    for x in 0i32..mr_vw {
+                        let li = (y * mr_vw + x).to_u64()
+                        if fg_m[li] != 0u8 {
+                            let off = li * tok_b
+                            mr_ref_tokens_bytes.push_bytes(r_lat.items.slice(off, off + tok_b))
+                            mr_img_tyx.push(20.0); mr_img_tyx.push(h_off + y.to_f64()); mr_img_tyx.push(w_off + x.to_f64())
+                            mr_n_ref_kept += 1i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let vae_enc_ms = ut_now_ms() - t_ve0
+
+    // ========================================================================
+    // PHASE 3: Single FLUX.2-Klein 9B INT8 ConvRot Load (~8.8 GB) + Instant BF16 LoRA Bypass Swap!
+    // ========================================================================
+    let t_dl0 = ut_now_ms()
+    let dit = try { pf_flux2.load_flux2_model(paths.flux2_9b_ckpt)? } catch { e => fail .Flux2(move e) }
+    let dit_load_ms = ut_now_ms() - t_dl0
+    std.sys.Stdio.eprintln("[blood3d flux2] loaded dit in ${dit_load_ms} ms | sgl_stream_start=${dit.sgl_stream_start}/${dit.num_single} (free_vram=${pf_cuda.vram_free_bytes() / 1048576u64} MB)")
+
+    let albedo_grid_bytes: Vec<u8> = []
+    let mr_grid_bytes: Vec<u8> = []
+    let albedo_diff_ms: f64 = 0.0
+    let mr_diff_ms: f64 = 0.0
+    {
+        defer pf_flux2.destroy_flux2_model(move dit)
+        let n_tot_tok = (tgt_keep_idx.len().to_i32() + n_ref_kept + 512i32).to_u64()
+        let work_need = pf_cuda.align_up(n_tot_tok * 168000u64 + 384u64 * 1024u64 * 1024u64, 4096u64)
+        let work_cap = if work_need > 5632u64 * 1024u64 * 1024u64 { 5632u64 * 1024u64 * 1024u64 } else { work_need }
+        let dit_work = try { pf_cuda.arena_create(work_cap)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move dit_work)
+        let dit_io = try { pf_cuda.arena_create(128u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move dit_io)
+
+        // Load cached empty Qwen3-8B prompt embedding [512, 12288] -> BF16 on GPU in 2 ms!
+        let ep_hdr = try { pf_safetensors.read_header_from_file(paths.empty_prompt_ckpt)? } catch { e => fail .Safetensors(move e) }
+        let ep_map = try { pf_cuda.mmap_open(paths.empty_prompt_ckpt)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.mmap_close(move ep_map)
+        let .Some(ep_i) = ep_hdr.index_by_name.lookup("conditioning") else { fail .InvalidConfig("missing conditioning in empty_prompt") }
+        let ep_blen = pf_safetensors.tensor_byte_len(ep_hdr.tensors[ep_i])
+        let d_ep_raw = try { pf_cuda.arena_alloc(mut dit_io, ep_blen)? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(ep_hdr, ep_map, "conditioning", d_ep_raw, false)? } catch { e => fail .Safetensors(move e) }
+        let d_txt_bf16 = try { pf_cuda.arena_alloc(mut dit_io, 512u64 * 12288u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.f32_to_bf16(d_ep_raw, d_txt_bf16, 512u64 * 12288u64, stream)? } catch { e => fail .Kernel(move e) }
+
+        let full_elems = n_full_tgt.to_u64() * 128u64
+        let d_bg = try { pf_cuda.arena_alloc(mut dit_io, bg_grid_bytes.len())? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.copy_h2d_bytes(d_bg, bg_grid_bytes.view_of())? } catch { e => fail .Cuda(move e) }
+        let ref_vec = std.bytes.Bytes.into_vec(move ref_tokens_bytes)
+        let d_refs = try { pf_cuda.arena_alloc(mut dit_io, ref_vec.len())? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.copy_h2d_bytes(d_refs, ref_vec.view_of())? } catch { e => fail .Cuda(move e) }
+        let d_lat_f32 = try { pf_cuda.arena_alloc(mut dit_io, full_elems * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_out_bf16 = try { pf_cuda.arena_alloc(mut dit_io, full_elems * 2u64)? } catch { e => fail .Cuda(move e) }
+
+        let fb_alb_th = if gpu_prof.use_fbcache { gpu_prof.fbcache_albedo_thresh } else { 0.0f32 }
+        let fb_mr_th = if gpu_prof.use_fbcache { gpu_prof.fbcache_mr_thresh } else { 0.0f32 }
+        let fb_consec = gpu_prof.fbcache_max_consec_skips
+        let alb_skips: i32 = 0i32
+        let mr_skips: i32 = 0i32
+
+        // Pass 3A: Albedo (6 views @ full view_res, Wave32 INT8 SageAttention + FBCache!)
+        let t_a0 = ut_now_ms()
+        {
+            let noise_a = ut_gaussian_f32_bytes(cfg.seed, full_elems)
+            try { pf_cuda.copy_h2d_bytes(d_lat_f32, noise_a.view_of())? } catch { e => fail .Cuda(move e) }
+            let alb_lora = try { pf_flux2.load_flux2_lora_bypass(paths.albedo_lora_ckpt, 1.0f32, stream)? } catch { e => fail .Flux2(move e) }
+            let _na = pf_flux2.attach_flux2_lora_bypass(mut dit, alb_lora)
+            ut_track_vram(mut peak_vram)
+            pf_cuda.arena_reset(mut dit_work)
+            let sres: Result<i32, UltraTexError> = try {
+                let sk = try {
+                    pf_flux2.sample_flux2_ultratex_masked_fb(
+                        dit, d_lat_f32, d_bg, tgt_keep_idx.view_of(), d_refs, n_ref_kept,
+                        img_tyx.view_of(), d_txt_bf16, 512i32, n_full_tgt, cfg.albedo_steps, 2.02,
+                        fb_alb_th, fb_consec, mut dit_work, d_out_bf16, stream,
+                    )?
+                } catch { e => fail .Flux2(move e) }
+                pf_cuda.sync()
+                .Ok(sk)
+            } catch { e => .Err(move e) }
+            pf_flux2.detach_flux2_lora_bypass(mut dit)
+            pf_flux2.destroy_flux2_lora_adapter(move alb_lora)
+            match move sres {
+                .Ok(sk) => { alb_skips = sk }
+                .Err(e) => fail move e
+            }
+        }
+        albedo_grid_bytes = Vec.with_capacity(full_elems * 2u64)
+        for _ in 0u64..(full_elems * 2u64) { albedo_grid_bytes.push(0u8) }
+        try { pf_cuda.copy_d2h_bytes(mut albedo_grid_bytes.items.slice_mut(0u64, full_elems * 2u64), d_out_bf16)? } catch { e => fail .Cuda(move e) }
+        albedo_diff_ms = ut_now_ms() - t_a0
+
+        // Pass 3B: Metallic / Roughness (Dual-Res MR @ 768 when vr=1024 + Wave32 INT8 SageAttention + FBCache!)
+        let t_m0 = ut_now_ms()
+        let mr_full_elems = if dual_mr { mr_n_full_tgt.to_u64() * 128u64 } else { full_elems }
+        {
+            let d_mr_lat = pf_cuda.GpuSlice { ptr: d_lat_f32.ptr, bytes: mr_full_elems * 4u64 }
+            let d_mr_out = pf_cuda.GpuSlice { ptr: d_out_bf16.ptr, bytes: mr_full_elems * 2u64 }
+            let d_mr_bg = if dual_mr {
+                let s = pf_cuda.GpuSlice { ptr: d_bg.ptr, bytes: mr_bg_grid_bytes.len() }
+                try { pf_cuda.copy_h2d_bytes(s, mr_bg_grid_bytes.view_of())? } catch { e => fail .Cuda(move e) }
+                s
+            } else { d_bg }
+            let d_mr_refs = if dual_mr {
+                let mv = std.bytes.Bytes.into_vec(move mr_ref_tokens_bytes)
+                let s = pf_cuda.GpuSlice { ptr: d_refs.ptr, bytes: mv.len() }
+                try { pf_cuda.copy_h2d_bytes(s, mv.view_of())? } catch { e => fail .Cuda(move e) }
+                s
+            } else { d_refs }
+
+            let noise_m = ut_gaussian_f32_bytes(cfg.seed + 1u64, mr_full_elems)
+            try { pf_cuda.copy_h2d_bytes(d_mr_lat, noise_m.view_of())? } catch { e => fail .Cuda(move e) }
+            let mr_lora = try { pf_flux2.load_flux2_lora_bypass(paths.mr_lora_ckpt, 1.0f32, stream)? } catch { e => fail .Flux2(move e) }
+            let _nm = pf_flux2.attach_flux2_lora_bypass(mut dit, mr_lora)
+            ut_track_vram(mut peak_vram)
+            pf_cuda.arena_reset(mut dit_work)
+            let sres: Result<i32, UltraTexError> = try {
+                let sk = if dual_mr {
+                    try {
+                        pf_flux2.sample_flux2_ultratex_masked_fb(
+                            dit, d_mr_lat, d_mr_bg, mr_tgt_keep_idx.view_of(), d_mr_refs, mr_n_ref_kept,
+                            mr_img_tyx.view_of(), d_txt_bf16, 512i32, mr_n_full_tgt, cfg.mr_steps, 2.02,
+                            fb_mr_th, fb_consec, mut dit_work, d_mr_out, stream,
+                        )?
+                    } catch { e => fail .Flux2(move e) }
+                } else {
+                    try {
+                        pf_flux2.sample_flux2_ultratex_masked_fb(
+                            dit, d_mr_lat, d_mr_bg, tgt_keep_idx.view_of(), d_mr_refs, n_ref_kept,
+                            img_tyx.view_of(), d_txt_bf16, 512i32, n_full_tgt, cfg.mr_steps, 2.02,
+                            fb_mr_th, fb_consec, mut dit_work, d_mr_out, stream,
+                        )?
+                    } catch { e => fail .Flux2(move e) }
+                }
+                pf_cuda.sync()
+                .Ok(sk)
+            } catch { e => .Err(move e) }
+            pf_flux2.detach_flux2_lora_bypass(mut dit)
+            pf_flux2.destroy_flux2_lora_adapter(move mr_lora)
+            match move sres {
+                .Ok(sk) => { mr_skips = sk }
+                .Err(e) => fail move e
+            }
+        }
+        mr_grid_bytes = Vec.with_capacity(mr_full_elems * 2u64)
+        for _ in 0u64..(mr_full_elems * 2u64) { mr_grid_bytes.push(0u8) }
+        try { pf_cuda.copy_d2h_bytes(mut mr_grid_bytes.items.slice_mut(0u64, mr_full_elems * 2u64), pf_cuda.GpuSlice { ptr: d_out_bf16.ptr, bytes: mr_full_elems * 2u64 })? } catch { e => fail .Cuda(move e) }
+        mr_diff_ms = ut_now_ms() - t_m0
+        std.sys.Stdio.eprintln("[blood3d ultratex] profile=${gpu_prof.id} | albedo=${vr}px (${cfg.albedo_steps} steps, FBCache skipped ${alb_skips}) | mr=${mr_vr}px (${cfg.mr_steps} steps, FBCache skipped ${mr_skips})")
+    }
+
+    // ========================================================================
+    // PHASE 4: Single UltraTex Flux2 VAE Decode (6 Albedo + 6 MR views) -> FREE VAE!
+    // ========================================================================
+    let t_vd0 = ut_now_ms()
+    let alb_view_lats = grid_bytes_to_views_latents(albedo_grid_bytes.view_of(), vh, vw)
+    let mr_view_lats = grid_bytes_to_views_latents(mr_grid_bytes.view_of(), mr_vh, mr_vw)
+    let alb_views_rgb: Vec<Vec<u8>> = []
+    let mr_views_rgb: Vec<Vec<u8>> = []
+    {
+        let vae = try { pf_vae_next.load_flux2_vae(paths.ultratex_vae_ckpt)? } catch { e => fail .Vae(move e) }
+        defer pf_vae_next.destroy_flux2_vae(move vae)
+        let vd_work = try { pf_cuda.arena_create(2560u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move vd_work)
+        let vd_io = try { pf_cuda.arena_create(32u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move vd_io)
+
+        let lat_b = (vh * vw).to_u64() * 128u64 * 2u64
+        let rgb_b = (vr * vr).to_u64() * 3u64
+        let d_lat = try { pf_cuda.arena_alloc(mut vd_io, lat_b)? } catch { e => fail .Cuda(move e) }
+        let d_rgb = try { pf_cuda.arena_alloc(mut vd_io, rgb_b)? } catch { e => fail .Cuda(move e) }
+
+        for vi in 0u64..6u64 {
+            try { pf_cuda.copy_h2d_bytes(d_lat, alb_view_lats[vi].view_of())? } catch { e => fail .Cuda(move e) }
+            try { pf_vae_next.decode_flux2_latents_to_rgb_u8(vae, mut vd_work, d_lat, d_rgb, 1i32, vh, vw, false, false)? } catch { e => fail .Vae(move e) }
+            pf_cuda.sync()
+            let h_rgb: Vec<u8> = Vec.with_capacity(rgb_b); for _ in 0u64..rgb_b { h_rgb.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_rgb.items.slice_mut(0u64, rgb_b), d_rgb)? } catch { e => fail .Cuda(move e) }
+            if !cfg.debug_dir.is_empty() && (vi == 0u64 || vi == 1u64 || vi == 2u64 || vi == 3u64) {
+                save_debug_png("${cfg.debug_dir}/ut_albedo_v${vi}.png", h_rgb.view_of(), vr, vr)?
+            }
+            alb_views_rgb.push(move h_rgb)
+        }
+        let mr_lat_b = (mr_vh * mr_vw).to_u64() * 128u64 * 2u64
+        let mr_rgb_b = (mr_vr * mr_vr).to_u64() * 3u64
+        let d_mlat = pf_cuda.GpuSlice { ptr: d_lat.ptr, bytes: mr_lat_b }
+        let d_mrgb = pf_cuda.GpuSlice { ptr: d_rgb.ptr, bytes: mr_rgb_b }
+        for vi in 0u64..6u64 {
+            try { pf_cuda.copy_h2d_bytes(d_mlat, mr_view_lats[vi].view_of())? } catch { e => fail .Cuda(move e) }
+            try { pf_vae_next.decode_flux2_latents_to_rgb_u8(vae, mut vd_work, d_mlat, d_mrgb, 1i32, mr_vh, mr_vw, false, false)? } catch { e => fail .Vae(move e) }
+            pf_cuda.sync()
+            let h_rgb: Vec<u8> = Vec.with_capacity(mr_rgb_b); for _ in 0u64..mr_rgb_b { h_rgb.push(0u8) }
+            try { pf_cuda.copy_d2h_bytes(mut h_rgb.items.slice_mut(0u64, mr_rgb_b), d_mrgb)? } catch { e => fail .Cuda(move e) }
+            mr_views_rgb.push(move h_rgb)
+        }
+    }
+    let vae_dec_ms = ut_now_ms() - t_vd0
+
+    // ========================================================================
+    // PHASE 5: Wave32 HIP 4K UV Rasterize + 6-View Projection + JFA Fill!
+    // ========================================================================
+    let t_bk0 = ut_now_ms()
+    let tr = cfg.tex_res
+    let tr_px = tr.to_u64() * tr.to_u64()
+    let albedo_4k_u8: Vec<u8> = Vec.with_capacity(tr_px * 3u64)
+    let mr_4k_u8: Vec<u8> = Vec.with_capacity(tr_px * 3u64)
+    for _ in 0u64..(tr_px * 3u64) { albedo_4k_u8.push(0u8); mr_4k_u8.push(0u8) }
+    {
+        let nv = mesh.verts.len() / 3u64
+        let nf = (mesh.faces.len() / 3u64).to_u32()
+        let v_pix = (vr * vr).to_u64()
+
+        // ~2.0 GB clean GPU arena for 4K baking (nothing else resident in VRAM!)
+        let b_arena = try { pf_cuda.arena_create(2048u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.arena_destroy(move b_arena)
+
+        let d_verts = try { pf_cuda.arena_alloc(mut b_arena, mesh.verts.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_norms = try { pf_cuda.arena_alloc(mut b_arena, mesh.normals.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_uvs = try { pf_cuda.arena_alloc(mut b_arena, mesh.uvs.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_faces_i32 = try { pf_cuda.arena_alloc(mut b_arena, mesh.faces.len() * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_faces_i64 = try { pf_cuda.arena_alloc(mut b_arena, mesh.faces.len() * 8u64)? } catch { e => fail .Cuda(move e) }
+        ut_upload_f32(d_verts, mesh.verts.view_of())?
+        ut_upload_f32(d_norms, mesh.normals.view_of())?
+        ut_upload_f32(d_uvs, mesh.uvs.view_of())?
+        ut_upload_i32(d_faces_i32, mesh.faces.view_of())?
+        ut_upload_i64_from_i32(d_faces_i64, mesh.faces.view_of())?
+        let _ = nv
+
+        // 1. 4K GPU UV Rasterization (2.47 ms!)
+        let d_fidx = try { pf_cuda.arena_alloc(mut b_arena, tr_px * 8u64)? } catch { e => fail .Cuda(move e) }
+        let d_bary = try { pf_cuda.arena_alloc(mut b_arena, tr_px * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_cov = try { pf_cuda.arena_alloc(mut b_arena, tr_px)? } catch { e => fail .Cuda(move e) }
+        let rc_r = blood3d_rocm.HipKernels.rasterize_uv(d_faces_i64.ptr, d_uvs.ptr, nf, tr, d_fidx.ptr, d_bary.ptr, d_cov.ptr, stream)
+        if rc_r != 0i32 { fail .InvalidConfig("blood_hip_rasterize_uv failed: ${rc_r}") }
+
+        // Compact covered texel indices on host (~16 MB copy, < 3 ms)
+        let h_cov: Vec<u8> = Vec.with_capacity(tr_px); for _ in 0u64..tr_px { h_cov.push(0u8) }
+        try { pf_cuda.copy_d2h_bytes(mut h_cov.items.slice_mut(0u64, tr_px), d_cov)? } catch { e => fail .Cuda(move e) }
+        let cov_pix: Vec<i32> = []
+        for p in 0u64..tr_px { if h_cov[p] != 0u8 { cov_pix.push(p.to_i32()) } }
+        let k_cov = cov_pix.len().to_i32()
+        let ku = k_cov.to_u64()
+        if ku == 0u64 { fail .InvalidConfig("UV rasterization produced 0 covered texels") }
+
+        let d_cov_pix = try { pf_cuda.arena_alloc(mut b_arena, ku * 4u64)? } catch { e => fail .Cuda(move e) }
+        ut_upload_i32(d_cov_pix, cov_pix.view_of())?
+        // Project BOTH K covered 4K texels AND nv mesh vertices together -> seeds 3D surface vertex-color diffusion!
+        let k_tot = ku + nv
+        let d_P = try { pf_cuda.arena_alloc(mut b_arena, k_tot * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_N = try { pf_cuda.arena_alloc(mut b_arena, k_tot * 12u64)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.uv_eval_texels_pn(d_verts, d_norms, d_faces_i32, d_fidx, d_bary, d_cov_pix, k_cov, d_P, d_N, stream)? } catch { e => fail .Kernel(move e) }
+        let d_P_verts = pf_cuda.GpuSlice { ptr: d_P.ptr + ku * 12u64, bytes: nv * 12u64 }
+        let d_N_verts = pf_cuda.GpuSlice { ptr: d_N.ptr + ku * 12u64, bytes: nv * 12u64 }
+        ut_upload_f32(d_P_verts, mesh.verts.view_of())?
+        ut_upload_f32(d_N_verts, mesh.normals.view_of())?
+
+        // Buffers for projection + 3D surface color diffusion + outside-gutter JFA fill (reused for Albedo and MR!)
+        let d_num = try { pf_cuda.arena_alloc(mut b_arena, k_tot * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_den = try { pf_cuda.arena_alloc(mut b_arena, k_tot * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_num_verts = pf_cuda.GpuSlice { ptr: d_num.ptr + ku * 12u64, bytes: nv * 12u64 }
+        let d_den_verts = pf_cuda.GpuSlice { ptr: d_den.ptr + ku * 4u64, bytes: nv * 4u64 }
+        let d_vcol = try { pf_cuda.arena_alloc(mut b_arena, nv * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_vknown = try { pf_cuda.arena_alloc(mut b_arena, nv)? } catch { e => fail .Cuda(move e) }
+        let d_cam = try { pf_cuda.arena_alloc(mut b_arena, 16u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_vu8 = try { pf_cuda.arena_alloc(mut b_arena, v_pix * 3u64)? } catch { e => fail .Cuda(move e) }
+        let d_vf32 = try { pf_cuda.arena_alloc(mut b_arena, v_pix * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_dep = try { pf_cuda.arena_alloc(mut b_arena, v_pix * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_keep = try { pf_cuda.arena_alloc(mut b_arena, v_pix)? } catch { e => fail .Cuda(move e) }
+        let d_fade = try { pf_cuda.arena_alloc(mut b_arena, v_pix * 4u64)? } catch { e => fail .Cuda(move e) }
+        let d_tex_raw = try { pf_cuda.arena_alloc(mut b_arena, tr_px * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_tex_jfa = try { pf_cuda.arena_alloc(mut b_arena, tr_px * 12u64)? } catch { e => fail .Cuda(move e) }
+        let d_valid = try { pf_cuda.arena_alloc(mut b_arena, tr_px)? } catch { e => fail .Cuda(move e) }
+        let d_out_u8 = try { pf_cuda.arena_alloc(mut b_arena, tr_px * 3u64)? } catch { e => fail .Cuda(move e) }
+
+        let h_vnum: Vec<u8> = Vec.with_capacity(nv * 12u64)
+        let h_vden: Vec<u8> = Vec.with_capacity(nv * 4u64)
+        for _ in 0u64..(nv * 12u64) { h_vnum.push(0u8) }
+        for _ in 0u64..(nv * 4u64) { h_vden.push(0u8) }
+
+        // Bake BOTH maps (Albedo & MR @ blend=8.0 for silky-smooth 3/4 view transitions!)
+        for pass in 0i32..2i32 {
+            try { pf_cuda.memset_zero(d_num, d_num.bytes)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.memset_zero(d_den, d_den.bytes)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.memset_zero(d_tex_raw, d_tex_raw.bytes)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.memset_zero(d_valid, d_valid.bytes)? } catch { e => fail .Cuda(move e) }
+
+            let p_vr = if pass == 0i32 || !dual_mr { vr } else { mr_vr }
+            let p_pix = (p_vr * p_vr).to_u64()
+            let d_vu8_p = pf_cuda.GpuSlice { ptr: d_vu8.ptr, bytes: p_pix * 3u64 }
+            let d_vf32_p = pf_cuda.GpuSlice { ptr: d_vf32.ptr, bytes: p_pix * 12u64 }
+            let d_dep_p = pf_cuda.GpuSlice { ptr: d_dep.ptr, bytes: p_pix * 4u64 }
+            let d_keep_p = pf_cuda.GpuSlice { ptr: d_keep.ptr, bytes: p_pix }
+            let d_fade_p = pf_cuda.GpuSlice { ptr: d_fade.ptr, bytes: p_pix * 4u64 }
+
+            let blend_e = 8.0f32
+            for vi in 0u64..6u64 {
+                let c = cams[vi]
+                let cam16: [f32; 16] = [
+                    c.eye_x, c.eye_y, c.eye_z,
+                    c.rx, c.ry, c.rz,
+                    c.ux, c.uy, c.uz,
+                    c.fx, c.fy, c.fz,
+                    0.0f32, c.tan_half_fov, 1.0f32, 0.0f32,
+                ]
+                ut_upload_f32(d_cam, cam16)?
+                if pass == 0i32 {
+                    try { pf_cuda.copy_h2d_bytes(d_vu8_p, alb_views_rgb[vi].view_of())? } catch { e => fail .Cuda(move e) }
+                    try { pf_cuda.copy_h2d_bytes(d_dep_p, depth_views_bytes[vi].view_of())? } catch { e => fail .Cuda(move e) }
+                } else {
+                    try { pf_cuda.copy_h2d_bytes(d_vu8_p, mr_views_rgb[vi].view_of())? } catch { e => fail .Cuda(move e) }
+                    if dual_mr {
+                        try { pf_cuda.copy_h2d_bytes(d_dep_p, mr_depth_views_bytes[vi].view_of())? } catch { e => fail .Cuda(move e) }
+                    } else {
+                        try { pf_cuda.copy_h2d_bytes(d_dep_p, depth_views_bytes[vi].view_of())? } catch { e => fail .Cuda(move e) }
+                    }
+                }
+                try { pf_kernels.rgb_u8_to_f32(d_vu8_p, d_vf32_p, p_pix * 3u64, stream)? } catch { e => fail .Kernel(move e) }
+                try { pf_kernels.depth_edges_fade_v2(d_dep_p, d_vf32_p, p_vr, p_vr, 0.0f32, c.tan_half_fov, d_keep_p, d_fade_p, stream)? } catch { e => fail .Kernel(move e) }
+                try {
+                    pf_kernels.project_view_uv_cam16(
+                        d_P, d_N, k_tot, d_cam, d_vf32_p, p_vr, p_vr,
+                        d_dep_p, d_keep_p, d_fade_p, blend_e, d_num, d_den, stream,
+                    )?
+                } catch { e => fail .Kernel(move e) }
+                pf_cuda.sync()
+            }
+            // Diffuse projected vertex colors across 3D mesh edges -> eliminates ALL cross-chart JFA bleed on unseen creases!
+            try { pf_cuda.copy_d2h_bytes(mut h_vnum.items.slice_mut(0u64, nv * 12u64), d_num_verts)? } catch { e => fail .Cuda(move e) }
+            try { pf_cuda.copy_d2h_bytes(mut h_vden.items.slice_mut(0u64, nv * 4u64), d_den_verts)? } catch { e => fail .Cuda(move e) }
+            let (vcol_f32, vknown_u8) = diffuse_vertex_colors_3d(mesh.verts.view_of(), mesh.faces.view_of(), h_vnum.view_of(), h_vden.view_of())
+            ut_upload_f32(d_vcol, vcol_f32.view_of())?
+            try { pf_cuda.copy_h2d_bytes(d_vknown, vknown_u8.view_of())? } catch { e => fail .Cuda(move e) }
+
+            try { pf_kernels.finalize_uv_proj_vcol(d_num, d_den, d_cov_pix, d_fidx, d_bary, d_faces_i32, d_vcol, d_vknown, k_cov, d_tex_raw, d_valid, stream)? } catch { e => fail .Kernel(move e) }
+            let rc_j = blood3d_rocm.HipKernels.jfa_fill(d_tex_raw.ptr, d_valid.ptr, tr, tr, 3i32, d_tex_jfa.ptr, stream)
+            if rc_j != 0i32 { fail .InvalidConfig("blood_hip_jfa_fill failed: ${rc_j}") }
+            try { pf_kernels.rgb_f32_to_u8(d_tex_jfa, d_out_u8, tr_px * 3u64, stream)? } catch { e => fail .Kernel(move e) }
+            pf_cuda.sync()
+
+            if pass == 0i32 {
+                try { pf_cuda.copy_d2h_bytes(mut albedo_4k_u8.items.slice_mut(0u64, tr_px * 3u64), d_out_u8)? } catch { e => fail .Cuda(move e) }
+            } else {
+                try { pf_cuda.copy_d2h_bytes(mut mr_4k_u8.items.slice_mut(0u64, tr_px * 3u64), d_out_u8)? } catch { e => fail .Cuda(move e) }
+            }
+        }
+    }
+    let bake_4k_ms = ut_now_ms() - t_bk0
+
+    // ========================================================================
+    // PHASE 6: Pure-Blood Binary glTF 2.0 (.glb) Writer!
+    // ========================================================================
+    let t_g0 = ut_now_ms()
+    if !cfg.debug_dir.is_empty() {
+        save_debug_png("${cfg.debug_dir}/ut_albedo_4k.png", albedo_4k_u8.view_of(), tr, tr)?
+        save_debug_png("${cfg.debug_dir}/ut_mr_4k.png", mr_4k_u8.view_of(), tr, tr)?
+    }
+    write_pbr_glb(cfg.out_glb_path, mesh, albedo_4k_u8.view_of(), mr_4k_u8.view_of(), tr)?
+    let glb_write_ms = ut_now_ms() - t_g0
+    let total_ms = ut_now_ms() - t_all0
+
+    UltraTexBenchStats {
+        prep_mesh_ms,
+        render_normals_ms,
+        vae_enc_ms,
+        dit_load_ms,
+        albedo_diff_ms,
+        mr_diff_ms,
+        vae_dec_ms,
+        bake_4k_ms,
+        glb_write_ms,
+        total_ms,
+        peak_vram_mb: peak_vram,
+        out_tris: mesh.faces.len() / 3u64,
+        out_verts: mesh.verts.len() / 3u64,
+    }
+}

@@ -1,0 +1,1203 @@
+/// Complete Pure-Blood FLUX.2 32-ch BF16 AutoencoderKL (Encoder + Decoder) with 128-ch BatchNorm
+/// 2x2 Patchify/Unpatchify AND exact Ideogram 4.6 128-ch latent scale/shift adapter!
+/// Uses native cuDNN 9 BF16 NHWC Conv2d + tiled Tensor Core BF16 mid-attention + optional CUDA Graph decode.
+/// Shared seamlessly by BOTH **FLUX.2 Klein 4B** and **Ideogram 4.6**!
+namespace pf_vae_next
+
+@derive(Eq, Show)
+pub enum VaeNextError {
+    Safetensors(pf_safetensors.SafetensorsError),
+    Cuda(pf_cuda.CudaError),
+    Kernel(pf_kernels.KernelError),
+    MissingWeight(str),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bf16Conv {
+    pub w: pf_cuda.GpuSlice,
+    pub bias: pf_cuda.GpuSlice,
+    pub cout: i32,
+    pub cin: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bf16Norm {
+    pub gamma: pf_cuda.GpuSlice,
+    pub beta: pf_cuda.GpuSlice,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Flux2ResBlock {
+    pub norm1: Bf16Norm,
+    pub conv1: Bf16Conv,
+    pub norm2: Bf16Norm,
+    pub conv2: Bf16Conv,
+    pub has_shortcut: bool,
+    pub shortcut: Bf16Conv,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Flux2MidAttn {
+    pub norm: Bf16Norm,
+    pub q: Bf16Conv,
+    pub k: Bf16Conv,
+    pub v: Bf16Conv,
+    pub proj_out: Bf16Conv,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Flux2UpLevel {
+    pub b0: Flux2ResBlock,
+    pub b1: Flux2ResBlock,
+    pub b2: Flux2ResBlock,
+    pub has_upsample: bool,
+    pub upsample: Bf16Conv,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Flux2DownLevel {
+    pub b0: Flux2ResBlock,
+    pub b1: Flux2ResBlock,
+    pub has_downsample: bool,
+    pub downsample: Bf16Conv,
+}
+
+/// Exact 128-channel Ideogram 4.6 scale vector (`comfy/latent_formats.py::Ideogram46`).
+/// Per channel: `ideogram = flux2 * scale + shift`.
+pub fn ideogram46_latent_scale() -> Vec<f32> {
+    [
+        1.0997508f32, 1.0879266f32, 1.0847897f32, 1.0787898f32, 1.0409388f32, 1.0377033f32, 1.0472225f32, 1.0432754f32,
+        0.99835718f32, 1.0045767f32, 0.99656679f32, 1.0007486f32, 0.98026808f32, 0.96844267f32, 0.96630165f32, 0.95786013f32,
+        1.0550235f32, 1.0492188f32, 1.0486571f32, 1.0472407f32, 1.0270466f32, 1.009937f32, 1.0367877f32, 1.019348f32,
+        1.1056394f32, 1.1004371f32, 1.1049393f32, 1.0999753f32, 1.081318f32, 1.081477f32, 1.0825678f32, 1.0799729f32,
+        0.97559607f32, 0.97834218f32, 0.98870259f32, 0.9904078f32, 1.1537695f32, 1.1352384f32, 1.1456165f32, 1.1485253f32,
+        1.122196f32, 1.1210519f32, 1.1239154f32, 1.1280181f32, 1.1047489f32, 1.0984595f32, 1.1084591f32, 1.104556f32,
+        1.0763669f32, 1.0714101f32, 1.0719786f32, 1.0670734f32, 1.1507925f32, 1.1533179f32, 1.1513295f32, 1.1529035f32,
+        1.0252348f32, 1.021846f32, 1.0239482f32, 1.0230915f32, 0.97807492f32, 0.98259656f32, 0.97734866f32, 0.9770959f32,
+        1.0835666f32, 1.0822635f32, 1.0819719f32, 1.0816311f32, 1.0888263f32, 1.0826917f32, 1.0861879f32, 1.0855199f32,
+        1.0928028f32, 1.0865344f32, 1.0921121f32, 1.0917141f32, 1.0035196f32, 0.99953866f32, 1.0064265f32, 1.0049836f32,
+        1.0825116f32, 1.0762028f32, 1.0824502f32, 1.0755976f32, 1.0889732f32, 1.0940681f32, 1.0951063f32, 1.0896253f32,
+        1.0891044f32, 1.0902681f32, 1.0881051f32, 1.089138f32, 1.1103998f32, 1.1063806f32, 1.1098268f32, 1.1069829f32,
+        1.0523278f32, 1.0400512f32, 1.0566604f32, 1.0425203f32, 1.1457594f32, 1.1407889f32, 1.1401787f32, 1.1402621f32,
+        1.0420462f32, 1.0378742f32, 1.0586632f32, 1.0498628f32, 1.0459853f32, 1.0473909f32, 1.0437312f32, 1.0449666f32,
+        0.97833349f32, 0.98377942f32, 0.97795346f32, 0.97828927f32, 1.0354514f32, 1.0283534f32, 1.0330073f32, 1.0278732f32,
+        1.0664949f32, 1.0651445f32, 1.0693036f32, 1.0663133f32, 1.0517942f32, 1.0504279f32, 1.0431164f32, 1.0401514f32,
+    ]
+}
+
+/// Exact 128-channel Ideogram 4.6 shift vector (`comfy/latent_formats.py::Ideogram46`).
+pub fn ideogram46_latent_shift() -> Vec<f32> {
+    [
+        -0.053351695f32, -0.059552484f32, -0.057423481f32, -0.060648232f32, -0.046543153f32, -0.049497806f32, -0.037066585f32, -0.036752428f32,
+        -0.17101665f32, -0.16785292f32, -0.17228185f32, -0.16708816f32, -0.15741125f32, -0.1555729f32, -0.15066089f32, -0.14913243f32,
+        0.082497359f32, 0.089308536f32, 0.077610366f32, 0.080634617f32, 0.10447923f32, 0.11294711f32, 0.080680553f32, 0.091880745f32,
+        -0.026689291f32, -0.026830258f32, -0.030837626f32, -0.028528073f32, 0.065895903f32, 0.066805032f32, 0.059788671f32, 0.060079861f32,
+        0.075806277f32, 0.075101855f32, 0.081409349f32, 0.083540813f32, 0.10769732f32, 0.101431f32, 0.11835852f32, 0.11781283f32,
+        -0.010074688f32, -0.01605848f32, -0.0045449824f32, -0.0073686456f32, -0.017110593f32, -0.013883664f32, -0.01333995f32, -0.012520937f32,
+        -0.06087967f32, -0.062934176f32, -0.058534095f32, -0.061045847f32, 0.051044211f32, 0.049115312f32, 0.046481986f32, 0.049958938f32,
+        -0.17744182f32, -0.18066527f32, -0.17395891f32, -0.1791737f32, 0.10463463f32, 0.1099917f32, 0.09726692f32, 0.096549375f32,
+        -0.24653694f32, -0.24722817f32, -0.23661023f32, -0.24279735f32, -0.0034748322f32, -0.00060156072f32, -0.0017669601f32, 0.0057117311f32,
+        0.048732481f32, 0.046371067f32, 0.055231514f32, 0.049718989f32, 0.038282741f32, 0.038031581f32, 0.033510955f32, 0.037498385f32,
+        0.085083714f32, 0.0814165f32, 0.084093512f32, 0.082934199f32, -0.015988886f32, -0.017991053f32, -0.011538958f32, -0.013104155f32,
+        0.14944306f32, 0.14553683f32, 0.15419636f32, 0.15207424f32, -0.13986795f32, -0.13735646f32, -0.15575202f32, -0.15023613f32,
+        0.059424614f32, 0.070419997f32, 0.055270466f32, 0.066260378f32, -0.082859313f32, -0.08483998f32, -0.090503809f32, -0.092090036f32,
+        -0.0048727634f32, 0.0028873363f32, -0.027038762f32, -0.015874432f32, -0.15406139f32, -0.15027591f32, -0.15512416f32, -0.14999216f32,
+        0.067705546f32, 0.063620461f32, 0.073422595f32, 0.071244098f32, 0.098291568f32, 0.097612492f32, 0.10337166f32, 0.10057332f32,
+        0.17491868f32, 0.17682759f32, 0.17716946f32, 0.17831903f32, 0.028496772f32, 0.027506596f32, 0.017347699f32, 0.01660836f32,
+    ]
+}
+
+/// Complete owned FLUX.2 32-ch BF16 VAE (Encoder + Decoder + 128-ch BN + Ideogram 4.6 tables) in ONE linear `VramArena` (~175 MiB)!
+pub linear struct Flux2Vae {
+    priv weights_arena: pf_cuda.VramArena,
+    pub bn_mean: pf_cuda.GpuSlice,          // F32[128]
+    pub bn_var: pf_cuda.GpuSlice,           // F32[128]
+    pub ideo_scale: pf_cuda.GpuSlice,       // F32[128]
+    pub ideo_shift: pf_cuda.GpuSlice,       // F32[128]
+    // Decoder
+    pub post_quant_conv: Bf16Conv,
+    pub dec_conv_in: Bf16Conv,
+    pub dec_mid_b1: Flux2ResBlock,
+    pub dec_mid_attn: Flux2MidAttn,
+    pub dec_mid_b2: Flux2ResBlock,
+    pub dec_up3: Flux2UpLevel,
+    pub dec_up2: Flux2UpLevel,
+    pub dec_up1: Flux2UpLevel,
+    pub dec_up0: Flux2UpLevel,
+    pub dec_norm_out: Bf16Norm,
+    pub dec_conv_out: Bf16Conv,
+    // Encoder
+    pub enc_conv_in: Bf16Conv,
+    pub enc_down0: Flux2DownLevel,
+    pub enc_down1: Flux2DownLevel,
+    pub enc_down2: Flux2DownLevel,
+    pub enc_down3: Flux2DownLevel,
+    pub enc_mid_b1: Flux2ResBlock,
+    pub enc_mid_attn: Flux2MidAttn,
+    pub enc_mid_b2: Flux2ResBlock,
+    pub enc_norm_out: Bf16Norm,
+    pub enc_conv_out: Bf16Conv,
+    pub quant_conv: Bf16Conv,
+}
+
+priv fn vn_empty_slice() -> pf_cuda.GpuSlice {
+    pf_cuda.GpuSlice { ptr: 0u64, bytes: 0u64 }
+}
+
+priv fn vn_empty_conv() -> Bf16Conv {
+    Bf16Conv { w: vn_empty_slice(), bias: vn_empty_slice(), cout: 0i32, cin: 0i32 }
+}
+
+priv fn vn_pack_f32_le(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(std.f32.to_bits(vals[i])) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn vn_load_f32_raw(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let blen: u64 = pf_safetensors.tensor_byte_len(hdr.tensors[idx])
+    let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+    dst
+}
+
+/// Loads a tensor (`F32`, `BF16`, or `F16` on disk) directly as `F16` into `arena` for 85.7-TFLOPS FP16-F16 cuDNN 9 Decoder!
+priv fn vn_load_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen: u64 = pf_safetensors.tensor_byte_len(info)
+    if info.dtype == .F16 {
+        let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+        return dst
+    }
+    pf_cuda.arena_reset(mut tmp_arena)
+    let raw: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let stream: u64 = pf_cuda.compute_stream()
+    if info.dtype == .BF16 {
+        let elems: u64 = blen / 2u64
+        let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.bf16_to_f16(raw, dst, elems, stream)? } catch { e => fail .Kernel(move e) }
+        return dst
+    }
+    let elems: u64 = blen / 4u64
+    let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.f32_to_f16(raw, dst, elems.to_i64(), stream)? } catch { e => fail .Kernel(move e) }
+    dst
+}
+
+priv fn vn_load_norm_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+) -> Bf16Norm needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    Bf16Norm {
+        gamma: vn_load_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.weight")?,
+        beta: vn_load_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.bias")?,
+    }
+}
+
+priv fn vn_load_conv1x1_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+    cout: i32,
+    cin: i32,
+) -> Bf16Conv needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    Bf16Conv {
+        w: vn_load_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.weight")?,
+        bias: vn_load_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.bias")?,
+        cout,
+        cin,
+    }
+}
+
+priv fn vn_load_conv3x3_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+    cout: i32,
+    cin: i32,
+) -> Bf16Conv needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let w_name: str = "${prefix}.weight"
+    let .Some(idx) = hdr.index_by_name.lookup(w_name) else { fail .MissingWeight(w_name) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen: u64 = pf_safetensors.tensor_byte_len(info)
+    let elems: u64 = cout.to_u64() * cin.to_u64() * 9u64
+    let stream: u64 = pf_cuda.compute_stream()
+
+    pf_cuda.arena_reset(mut tmp_arena)
+    let raw: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, w_name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let oihw_f16: pf_cuda.GpuSlice = if info.dtype == .F16 {
+        raw
+    } else if info.dtype == .BF16 {
+        let b: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.bf16_to_f16(raw, b, elems, stream)? } catch { e => fail .Kernel(move e) }
+        b
+    } else {
+        let b: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.f32_to_f16(raw, b, elems.to_i64(), stream)? } catch { e => fail .Kernel(move e) }
+        b
+    }
+    let w_ohwi: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.oihw_to_ohwi_3x3_f16(oihw_f16, w_ohwi, cout, cin, stream)? } catch { e => fail .Kernel(move e) }
+    let bias: pf_cuda.GpuSlice = vn_load_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.bias")?
+    Bf16Conv { w: w_ohwi, bias, cout, cin }
+}
+
+priv fn vn_load_resblock_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+    cin: i32,
+    cout: i32,
+) -> Flux2ResBlock needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let norm1: Bf16Norm = vn_load_norm_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.norm1")?
+    let conv1: Bf16Conv = vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.conv1", cout, cin)?
+    let norm2: Bf16Norm = vn_load_norm_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.norm2")?
+    let conv2: Bf16Conv = vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.conv2", cout, cout)?
+    let has_sc: bool = cin != cout
+    let sc: Bf16Conv = if has_sc {
+        vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.nin_shortcut", cout, cin)?
+    } else {
+        vn_empty_conv()
+    }
+    Flux2ResBlock { norm1, conv1, norm2, conv2, has_shortcut: has_sc, shortcut: sc }
+}
+
+priv fn vn_load_up_level_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    lvl: i32,
+    cin: i32,
+    cout: i32,
+    has_up: bool,
+) -> Flux2UpLevel needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let p: str = "decoder.up.${std.text.show<i32>(lvl)}"
+    let b0: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.0", cin, cout)?
+    let b1: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.1", cout, cout)?
+    let b2: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.2", cout, cout)?
+    let up: Bf16Conv = if has_up {
+        vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.upsample.conv", cout, cout)?
+    } else {
+        vn_empty_conv()
+    }
+    Flux2UpLevel { b0, b1, b2, has_upsample: has_up, upsample: up }
+}
+
+priv fn vn_load_down_level_f16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    lvl: i32,
+    cin: i32,
+    cout: i32,
+    has_ds: bool,
+) -> Flux2DownLevel needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let p: str = "encoder.down.${std.text.show<i32>(lvl)}"
+    let b0: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.0", cin, cout)?
+    let b1: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.1", cout, cout)?
+    let ds: Bf16Conv = if has_ds {
+        vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "${p}.downsample.conv", cout, cout)?
+    } else {
+        vn_empty_conv()
+    }
+    Flux2DownLevel { b0, b1, has_downsample: has_ds, downsample: ds }
+}
+
+/// Loads a tensor (`F32` or `BF16` on disk) directly as `BF16` into `arena` using `tmp_arena`.
+priv fn vn_load_bf16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen: u64 = pf_safetensors.tensor_byte_len(info)
+    if info.dtype == .BF16 {
+        let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+        return dst
+    }
+    pf_cuda.arena_reset(mut tmp_arena)
+    let raw: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let elems: u64 = blen / 4u64
+    let dst: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    let stream: u64 = pf_cuda.compute_stream()
+    try { pf_kernels.f32_to_bf16(raw, dst, elems, stream)? } catch { e => fail .Kernel(move e) }
+    dst
+}
+
+priv fn vn_load_norm(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+) -> Bf16Norm needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    Bf16Norm {
+        gamma: vn_load_bf16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.weight")?,
+        beta: vn_load_bf16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.bias")?,
+    }
+}
+
+priv fn vn_load_conv1x1(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+    cout: i32,
+    cin: i32,
+) -> Bf16Conv needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    Bf16Conv {
+        w: vn_load_bf16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.weight")?,
+        bias: vn_load_bf16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.bias")?,
+        cout,
+        cin,
+    }
+}
+
+priv fn vn_load_conv3x3(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+    cout: i32,
+    cin: i32,
+) -> Bf16Conv needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let w_name: str = "${prefix}.weight"
+    let .Some(idx) = hdr.index_by_name.lookup(w_name) else { fail .MissingWeight(w_name) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen: u64 = pf_safetensors.tensor_byte_len(info)
+    let elems: u64 = cout.to_u64() * cin.to_u64() * 9u64
+    let stream: u64 = pf_cuda.compute_stream()
+
+    pf_cuda.arena_reset(mut tmp_arena)
+    let raw: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, w_name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let oihw_bf16: pf_cuda.GpuSlice = if info.dtype == .BF16 {
+        raw
+    } else {
+        let b: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut tmp_arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.f32_to_bf16(raw, b, elems, stream)? } catch { e => fail .Kernel(move e) }
+        b
+    }
+    let w_ohwi: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    // Raw 16-bit OIHW -> OHWI transpose works identically on BF16!
+    try { pf_kernels.oihw_to_ohwi_3x3_f16(oihw_bf16, w_ohwi, cout, cin, stream)? } catch { e => fail .Kernel(move e) }
+    let bias: pf_cuda.GpuSlice = vn_load_bf16(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.bias")?
+    Bf16Conv { w: w_ohwi, bias, cout, cin }
+}
+
+priv fn vn_load_resblock(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    prefix: str,
+    cin: i32,
+    cout: i32,
+) -> Flux2ResBlock needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let norm1: Bf16Norm = vn_load_norm(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.norm1")?
+    let conv1: Bf16Conv = vn_load_conv3x3(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.conv1", cout, cin)?
+    let norm2: Bf16Norm = vn_load_norm(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.norm2")?
+    let conv2: Bf16Conv = vn_load_conv3x3(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.conv2", cout, cout)?
+    let has_sc: bool = cin != cout
+    let sc: Bf16Conv = if has_sc {
+        vn_load_conv1x1(hdr, mapped, mut arena, mut tmp_arena, "${prefix}.nin_shortcut", cout, cin)?
+    } else {
+        vn_empty_conv()
+    }
+    Flux2ResBlock { norm1, conv1, norm2, conv2, has_shortcut: has_sc, shortcut: sc }
+}
+
+priv fn vn_load_up_level(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    lvl: i32,
+    cin: i32,
+    cout: i32,
+    has_up: bool,
+) -> Flux2UpLevel needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let p: str = "decoder.up.${std.text.show<i32>(lvl)}"
+    let b0: Flux2ResBlock = vn_load_resblock(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.0", cin, cout)?
+    let b1: Flux2ResBlock = vn_load_resblock(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.1", cout, cout)?
+    let b2: Flux2ResBlock = vn_load_resblock(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.2", cout, cout)?
+    let up: Bf16Conv = if has_up {
+        vn_load_conv3x3(hdr, mapped, mut arena, mut tmp_arena, "${p}.upsample.conv", cout, cout)?
+    } else {
+        vn_empty_conv()
+    }
+    Flux2UpLevel { b0, b1, b2, has_upsample: has_up, upsample: up }
+}
+
+priv fn vn_load_down_level(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp_arena: pf_cuda.VramArena,
+    lvl: i32,
+    cin: i32,
+    cout: i32,
+    has_ds: bool,
+) -> Flux2DownLevel needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let p: str = "encoder.down.${std.text.show<i32>(lvl)}"
+    let b0: Flux2ResBlock = vn_load_resblock(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.0", cin, cout)?
+    let b1: Flux2ResBlock = vn_load_resblock(hdr, mapped, mut arena, mut tmp_arena, "${p}.block.1", cout, cout)?
+    let ds: Bf16Conv = if has_ds {
+        vn_load_conv3x3(hdr, mapped, mut arena, mut tmp_arena, "${p}.downsample.conv", cout, cout)?
+    } else {
+        vn_empty_conv()
+    }
+    Flux2DownLevel { b0, b1, has_downsample: has_ds, downsample: ds }
+}
+
+priv struct LoadedFlux2VaeParts {
+    bn_mean: pf_cuda.GpuSlice,
+    bn_var: pf_cuda.GpuSlice,
+    ideo_scale: pf_cuda.GpuSlice,
+    ideo_shift: pf_cuda.GpuSlice,
+    post_quant_conv: Bf16Conv,
+    dec_conv_in: Bf16Conv,
+    dec_mid_b1: Flux2ResBlock,
+    dec_mid_attn: Flux2MidAttn,
+    dec_mid_b2: Flux2ResBlock,
+    dec_up3: Flux2UpLevel,
+    dec_up2: Flux2UpLevel,
+    dec_up1: Flux2UpLevel,
+    dec_up0: Flux2UpLevel,
+    dec_norm_out: Bf16Norm,
+    dec_conv_out: Bf16Conv,
+    enc_conv_in: Bf16Conv,
+    enc_down0: Flux2DownLevel,
+    enc_down1: Flux2DownLevel,
+    enc_down2: Flux2DownLevel,
+    enc_down3: Flux2DownLevel,
+    enc_mid_b1: Flux2ResBlock,
+    enc_mid_attn: Flux2MidAttn,
+    enc_mid_b2: Flux2ResBlock,
+    enc_norm_out: Bf16Norm,
+    enc_conv_out: Bf16Conv,
+    quant_conv: Bf16Conv,
+}
+
+/// Loads `flux2-vae.safetensors` (both Encoder & Decoder + 128-ch BN + Ideogram 4.6 tables) into a 192 MiB `VramArena`.
+pub fn load_flux2_vae(ckpt_path: str) -> Flux2Vae needs { std.sys.Fs, pf_cuda.CudaApi } fails { VaeNextError } {
+    let hdr: pf_safetensors.SafetensorsHeader = try { pf_safetensors.read_header_from_file(ckpt_path)? } catch { e => fail .Safetensors(move e) }
+    let mapped: pf_cuda.MmapFile = try { pf_cuda.mmap_open(ckpt_path)? } catch { e => fail .Cuda(move e) }
+    defer pf_cuda.mmap_close(move mapped)
+
+    let arena: pf_cuda.VramArena = try { pf_cuda.arena_create(192u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    let tmp_arena: pf_cuda.VramArena = try { pf_cuda.arena_create(32u64 * 1024u64 * 1024u64)? } catch {
+        e => { pf_cuda.arena_destroy(move arena); fail .Cuda(move e) }
+    }
+    defer pf_cuda.arena_destroy(move tmp_arena)
+
+    let loaded: Result<LoadedFlux2VaeParts, VaeNextError> = try {
+        let bn_mean: pf_cuda.GpuSlice = vn_load_f32_raw(hdr, mapped, mut arena, "bn.running_mean")?
+        let bn_var: pf_cuda.GpuSlice = vn_load_f32_raw(hdr, mapped, mut arena, "bn.running_var")?
+        let ideo_scale: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, 128u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+        let ideo_shift: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut arena, 128u64 * 4u64)? } catch { e => fail .Cuda(move e) }
+        let sc_v: Vec<f32> = ideogram46_latent_scale()
+        let sh_v: Vec<f32> = ideogram46_latent_shift()
+        let sc_b: Vec<u8> = vn_pack_f32_le(sc_v.view_of())
+        let sh_b: Vec<u8> = vn_pack_f32_le(sh_v.view_of())
+        try { pf_cuda.copy_h2d_bytes(ideo_scale, sc_b.view_of())? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.copy_h2d_bytes(ideo_shift, sh_b.view_of())? } catch { e => fail .Cuda(move e) }
+
+        // Decoder (PURE FP16-F16 -> 85.7 TFLOPS cuDNN 9 CUDNN_DATA_HALF + Hardware-Fused Bias+Residual!)
+        let post_quant_conv: Bf16Conv = vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.post_quant_conv", 32i32, 32i32)?
+        let dec_conv_in: Bf16Conv = vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.conv_in", 512i32, 32i32)?
+        let dec_mid_b1: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.block_1", 512i32, 512i32)?
+        let dec_mid_attn: Flux2MidAttn = Flux2MidAttn {
+            norm: vn_load_norm_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.attn_1.norm")?,
+            q: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.attn_1.q", 512i32, 512i32)?,
+            k: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.attn_1.k", 512i32, 512i32)?,
+            v: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.attn_1.v", 512i32, 512i32)?,
+            proj_out: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.attn_1.proj_out", 512i32, 512i32)?,
+        }
+        let dec_mid_b2: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.mid.block_2", 512i32, 512i32)?
+        let dec_up3: Flux2UpLevel = vn_load_up_level_f16(hdr, mapped, mut arena, mut tmp_arena, 3i32, 512i32, 512i32, true)?
+        let dec_up2: Flux2UpLevel = vn_load_up_level_f16(hdr, mapped, mut arena, mut tmp_arena, 2i32, 512i32, 512i32, true)?
+        let dec_up1: Flux2UpLevel = vn_load_up_level_f16(hdr, mapped, mut arena, mut tmp_arena, 1i32, 512i32, 256i32, true)?
+        let dec_up0: Flux2UpLevel = vn_load_up_level_f16(hdr, mapped, mut arena, mut tmp_arena, 0i32, 256i32, 128i32, false)?
+        let dec_norm_out: Bf16Norm = vn_load_norm_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.norm_out")?
+        let dec_conv_out: Bf16Conv = vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "decoder.conv_out", 3i32, 128i32)?
+
+        // Encoder (PURE FP16-F16 -> 85.7 TFLOPS cuDNN 9 CUDNN_DATA_HALF + Hardware-Fused Bias+Residual!)
+        let enc_conv_in: Bf16Conv = vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.conv_in", 128i32, 3i32)?
+        let enc_down0: Flux2DownLevel = vn_load_down_level_f16(hdr, mapped, mut arena, mut tmp_arena, 0i32, 128i32, 128i32, true)?
+        let enc_down1: Flux2DownLevel = vn_load_down_level_f16(hdr, mapped, mut arena, mut tmp_arena, 1i32, 128i32, 256i32, true)?
+        let enc_down2: Flux2DownLevel = vn_load_down_level_f16(hdr, mapped, mut arena, mut tmp_arena, 2i32, 256i32, 512i32, true)?
+        let enc_down3: Flux2DownLevel = vn_load_down_level_f16(hdr, mapped, mut arena, mut tmp_arena, 3i32, 512i32, 512i32, false)?
+        let enc_mid_b1: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.block_1", 512i32, 512i32)?
+        let enc_mid_attn: Flux2MidAttn = Flux2MidAttn {
+            norm: vn_load_norm_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.attn_1.norm")?,
+            q: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.attn_1.q", 512i32, 512i32)?,
+            k: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.attn_1.k", 512i32, 512i32)?,
+            v: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.attn_1.v", 512i32, 512i32)?,
+            proj_out: vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.attn_1.proj_out", 512i32, 512i32)?,
+        }
+        let enc_mid_b2: Flux2ResBlock = vn_load_resblock_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.mid.block_2", 512i32, 512i32)?
+        let enc_norm_out: Bf16Norm = vn_load_norm_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.norm_out")?
+        let enc_conv_out: Bf16Conv = vn_load_conv3x3_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.conv_out", 64i32, 512i32)?
+        let quant_conv: Bf16Conv = vn_load_conv1x1_f16(hdr, mapped, mut arena, mut tmp_arena, "encoder.quant_conv", 64i32, 64i32)?
+        pf_cuda.sync()
+
+        .Ok(LoadedFlux2VaeParts {
+            bn_mean, bn_var, ideo_scale, ideo_shift,
+            post_quant_conv, dec_conv_in, dec_mid_b1, dec_mid_attn, dec_mid_b2,
+            dec_up3, dec_up2, dec_up1, dec_up0, dec_norm_out, dec_conv_out,
+            enc_conv_in, enc_down0, enc_down1, enc_down2, enc_down3,
+            enc_mid_b1, enc_mid_attn, enc_mid_b2, enc_norm_out, enc_conv_out, quant_conv,
+        })
+    } catch { e => .Err(move e) }
+
+    match move loaded {
+        .Ok(p) => Flux2Vae {
+            weights_arena: move arena,
+            bn_mean: p.bn_mean, bn_var: p.bn_var, ideo_scale: p.ideo_scale, ideo_shift: p.ideo_shift,
+            post_quant_conv: p.post_quant_conv, dec_conv_in: p.dec_conv_in,
+            dec_mid_b1: p.dec_mid_b1, dec_mid_attn: p.dec_mid_attn, dec_mid_b2: p.dec_mid_b2,
+            dec_up3: p.dec_up3, dec_up2: p.dec_up2, dec_up1: p.dec_up1, dec_up0: p.dec_up0,
+            dec_norm_out: p.dec_norm_out, dec_conv_out: p.dec_conv_out,
+            enc_conv_in: p.enc_conv_in, enc_down0: p.enc_down0, enc_down1: p.enc_down1,
+            enc_down2: p.enc_down2, enc_down3: p.enc_down3,
+            enc_mid_b1: p.enc_mid_b1, enc_mid_attn: p.enc_mid_attn, enc_mid_b2: p.enc_mid_b2,
+            enc_norm_out: p.enc_norm_out, enc_conv_out: p.enc_conv_out, quant_conv: p.quant_conv,
+        },
+        .Err(e) => {
+            pf_cuda.arena_destroy(move arena)
+            fail move e
+        }
+    }
+}
+
+pub fn destroy_flux2_vae(move v: Flux2Vae) needs { pf_cuda.CudaApi } {
+    let Flux2Vae { weights_arena, .. } = move v
+    pf_cuda.arena_destroy(move weights_arena)
+}
+
+priv fn f16_conv1x1(x: pf_cuda.GpuSlice, c: Bf16Conv, out: pf_cuda.GpuSlice, res_ptr: u64, n_pix: i32, stream: u64) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    try { pf_cuda.gemm(.Fp16F16, x, c.w, out, n_pix, c.cout, c.cin, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.add_bias_residual_f16(out, c.bias.ptr, res_ptr, n_pix.to_i64(), c.cout, stream)? } catch { e => fail .Kernel(move e) }
+}
+
+priv fn f16_conv3x3_s1(x: pf_cuda.GpuSlice, c: Bf16Conv, out: pf_cuda.GpuSlice, res_ptr: u64, h: i32, w_px: i32, stream: u64) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let st: i32 = pf_cuda.cudnn_conv3x3_nhwc_f16(
+        x, c.w, c.bias.ptr, res_ptr, out,
+        1i32, h, w_px, c.cin, c.cout, 1i32, true,
+    )
+    if st == 0i32 { return }
+    if st == 1i32 {
+        try { pf_kernels.add_bias_residual_f16(out, c.bias.ptr, res_ptr, (h * w_px).to_i64(), c.cout, stream)? } catch { e => fail .Kernel(move e) }
+        return
+    }
+    fail .Cuda(pf_cuda.CudaError.GemmFailed { kind: 98i32, status: st })
+}
+
+/// Asymmetric `(0,1,0,1)` stride-2 PURE FP16-F16 Conv3x3 (85.7 TFLOPS cuBLASLt GEMM!).
+priv fn f16_conv3x3_s2_asym(col_buf: pf_cuda.GpuSlice, x: pf_cuda.GpuSlice, c: Bf16Conv, out: pf_cuda.GpuSlice, h: i32, w_px: i32, stream: u64) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let h_out: i32 = h / 2i32
+    let w_out: i32 = w_px / 2i32
+    let k: i32 = 9i32 * c.cin
+    let row_bytes: u64 = w_out.to_u64() * k.to_u64() * 2u64
+    let max_strip: i32 = if row_bytes == 0u64 { h_out } else { (col_buf.bytes / row_bytes).to_i32() }
+    let strip_h: i32 = if max_strip < 1i32 { 1i32 } else if max_strip > h_out { h_out } else { max_strip }
+
+    let oh0: i32 = 0i32
+    while oh0 < h_out {
+        let ohc: i32 = if oh0 + strip_h <= h_out { strip_h } else { h_out - oh0 }
+        let m: i32 = ohc * w_out
+        try { pf_kernels.im2col_3x3_s2_asym_strip_f16(x.ptr, col_buf, h, w_px, c.cin, oh0, ohc, stream)? } catch { e => fail .Kernel(move e) }
+        let out_off: u64 = oh0.to_u64() * w_out.to_u64() * c.cout.to_u64() * 2u64
+        let out_strip = pf_cuda.GpuSlice { ptr: out.ptr + out_off, bytes: m.to_u64() * c.cout.to_u64() * 2u64 }
+        try { pf_cuda.gemm(.Fp16F16, col_buf, c.w, out_strip, m, c.cout, k, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.add_bias_residual_f16(out_strip, c.bias.ptr, 0u64, m.to_i64(), c.cout, stream)? } catch { e => fail .Kernel(move e) }
+        oh0 += ohc
+    }
+}
+
+priv fn f16_mid_attn_tiled(
+    q_buf: pf_cuda.GpuSlice,
+    k_buf: pf_cuda.GpuSlice,
+    v_buf: pf_cuda.GpuSlice,
+    out_buf: pf_cuda.GpuSlice,
+    s_scratch: pf_cuda.GpuSlice,
+    hw: i32,
+    c: i32,
+    scale: f32,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let row_bytes: u64 = hw.to_u64() * 2u64
+    let max_q: i32 = if row_bytes == 0u64 { hw } else { (s_scratch.bytes / row_bytes).to_i32() }
+    let chunk: i32 = if max_q < 64i32 { 64i32 } else if max_q > hw { hw } else { max_q }
+    let q0: i32 = 0i32
+    while q0 < hw {
+        let qc: i32 = if q0 + chunk <= hw { chunk } else { hw - q0 }
+        let q_sub = pf_cuda.GpuSlice { ptr: q_buf.ptr + q0.to_u64() * c.to_u64() * 2u64, bytes: qc.to_u64() * c.to_u64() * 2u64 }
+        let o_sub = pf_cuda.GpuSlice { ptr: out_buf.ptr + q0.to_u64() * c.to_u64() * 2u64, bytes: qc.to_u64() * c.to_u64() * 2u64 }
+        let s_sub = pf_cuda.GpuSlice { ptr: s_scratch.ptr, bytes: qc.to_u64() * hw.to_u64() * 2u64 }
+        try { pf_cuda.gemm(.Fp16F16, q_sub, k_buf, s_sub, qc, hw, c, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.softmax_rows_f16(s_sub, qc, hw, scale, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm(.Fp16F16, s_sub, v_buf, o_sub, qc, c, hw, false, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        q0 += qc
+    }
+}
+
+priv fn flux2_resblock_f16(
+    x: pf_cuda.GpuSlice,
+    tmp_a: pf_cuda.GpuSlice,
+    tmp_b: pf_cuda.GpuSlice,
+    sc_buf: pf_cuda.GpuSlice,
+    out: pf_cuda.GpuSlice,
+    rb: Flux2ResBlock,
+    h: i32,
+    w_px: i32,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let hw: i32 = h * w_px
+    let res_ptr: u64 = if rb.has_shortcut {
+        f16_conv1x1(x, rb.shortcut, sc_buf, 0u64, hw, stream)?
+        sc_buf.ptr
+    } else {
+        x.ptr
+    }
+    let norm1_out: pf_cuda.GpuSlice = if rb.has_shortcut { x } else { tmp_a }
+    try { pf_kernels.groupnorm_silu_nhwc_f16(x, rb.norm1.gamma.ptr, rb.norm1.beta.ptr, norm1_out, 1i32, hw, rb.conv1.cin, 32i32, 1e-6f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    f16_conv3x3_s1(norm1_out, rb.conv1, tmp_b, 0u64, h, w_px, stream)?
+    try { pf_kernels.groupnorm_silu_nhwc_f16(tmp_b, rb.norm2.gamma.ptr, rb.norm2.beta.ptr, tmp_a, 1i32, hw, rb.conv2.cin, 32i32, 1e-6f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    f16_conv3x3_s1(tmp_a, rb.conv2, out, res_ptr, h, w_px, stream)?
+}
+
+priv fn bf16_conv1x1(x: pf_cuda.GpuSlice, c: Bf16Conv, out: pf_cuda.GpuSlice, res_ptr: u64, n_pix: i32, stream: u64) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    try { pf_cuda.gemm(.Bf16F32, x, c.w, out, n_pix, c.cout, c.cin, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+    try { pf_kernels.add_bias_residual_bf16(out, c.bias.ptr, res_ptr, 0u64, n_pix, c.cout, stream)? } catch { e => fail .Kernel(move e) }
+}
+
+priv fn bf16_conv3x3_s1(x: pf_cuda.GpuSlice, c: Bf16Conv, out: pf_cuda.GpuSlice, res_ptr: u64, h: i32, w_px: i32, stream: u64) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let st: i32 = pf_cuda.cudnn_conv2d_nhwc(
+        x, c.w, c.bias.ptr, res_ptr, out,
+        1i32, h, w_px, c.cin, c.cout, 3i32, 3i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, true, false,
+    )
+    if st == 0i32 { return }
+    if st == 1i32 {
+        try { pf_kernels.add_bias_residual_bf16(out, c.bias.ptr, res_ptr, 0u64, h * w_px, c.cout, stream)? } catch { e => fail .Kernel(move e) }
+        return
+    }
+    fail .Cuda(pf_cuda.CudaError.GemmFailed { kind: 98i32, status: st })
+}
+
+/// Asymmetric `(0,1,0,1)` stride-2 BF16 Conv3x3 (reuses 16-bit raw strip im2col + BF16 cuBLASLt GEMM!).
+priv fn bf16_conv3x3_s2_asym(col_buf: pf_cuda.GpuSlice, x: pf_cuda.GpuSlice, c: Bf16Conv, out: pf_cuda.GpuSlice, h: i32, w_px: i32, stream: u64) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let h_out: i32 = h / 2i32
+    let w_out: i32 = w_px / 2i32
+    let k: i32 = 9i32 * c.cin
+    let row_bytes: u64 = w_out.to_u64() * k.to_u64() * 2u64
+    let max_strip: i32 = if row_bytes == 0u64 { h_out } else { (col_buf.bytes / row_bytes).to_i32() }
+    let strip_h: i32 = if max_strip < 1i32 { 1i32 } else if max_strip > h_out { h_out } else { max_strip }
+
+    let oh0: i32 = 0i32
+    while oh0 < h_out {
+        let ohc: i32 = if oh0 + strip_h <= h_out { strip_h } else { h_out - oh0 }
+        let m: i32 = ohc * w_out
+        // im2col_3x3_s2_asym_strip_f16 moves raw u64 (4x16-bit) & pads 0x0000 -> bit-exact on BF16!
+        try { pf_kernels.im2col_3x3_s2_asym_strip_f16(x.ptr, col_buf, h, w_px, c.cin, oh0, ohc, stream)? } catch { e => fail .Kernel(move e) }
+        let out_off: u64 = oh0.to_u64() * w_out.to_u64() * c.cout.to_u64() * 2u64
+        let out_strip = pf_cuda.GpuSlice { ptr: out.ptr + out_off, bytes: m.to_u64() * c.cout.to_u64() * 2u64 }
+        try { pf_cuda.gemm(.Bf16F32, col_buf, c.w, out_strip, m, c.cout, k, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.add_bias_residual_bf16(out_strip, c.bias.ptr, 0u64, 0u64, m, c.cout, stream)? } catch { e => fail .Kernel(move e) }
+        oh0 += ohc
+    }
+}
+
+/// Tiled cuBLASLt BF16 single-head mid-attention (`[HW, C]`): uses full Tensor Cores for ANY resolution!
+priv fn bf16_mid_attn_tiled(
+    q_buf: pf_cuda.GpuSlice,
+    k_buf: pf_cuda.GpuSlice,
+    v_buf: pf_cuda.GpuSlice,
+    out_buf: pf_cuda.GpuSlice,
+    s_scratch: pf_cuda.GpuSlice,
+    hw: i32,
+    c: i32,
+    scale: f32,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let row_bytes: u64 = hw.to_u64() * 2u64
+    let max_q: i32 = if row_bytes == 0u64 { hw } else { (s_scratch.bytes / row_bytes).to_i32() }
+    let chunk: i32 = if max_q < 64i32 { 64i32 } else if max_q > hw { hw } else { max_q }
+    let q0: i32 = 0i32
+    while q0 < hw {
+        let qc: i32 = if q0 + chunk <= hw { chunk } else { hw - q0 }
+        let q_sub = pf_cuda.GpuSlice { ptr: q_buf.ptr + q0.to_u64() * c.to_u64() * 2u64, bytes: qc.to_u64() * c.to_u64() * 2u64 }
+        let o_sub = pf_cuda.GpuSlice { ptr: out_buf.ptr + q0.to_u64() * c.to_u64() * 2u64, bytes: qc.to_u64() * c.to_u64() * 2u64 }
+        let s_sub = pf_cuda.GpuSlice { ptr: s_scratch.ptr, bytes: qc.to_u64() * hw.to_u64() * 2u64 }
+        try { pf_cuda.gemm(.Bf16F32, q_sub, k_buf, s_sub, qc, hw, c, true, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        try { pf_kernels.softmax_rows_bf16(s_sub, qc, hw, scale, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_cuda.gemm(.Bf16F32, s_sub, v_buf, o_sub, qc, c, hw, false, 0.0f32)? } catch { e => fail .Cuda(move e) }
+        q0 += qc
+    }
+}
+
+priv fn flux2_resblock(
+    x: pf_cuda.GpuSlice,
+    tmp_a: pf_cuda.GpuSlice,
+    tmp_b: pf_cuda.GpuSlice,
+    sc_buf: pf_cuda.GpuSlice,
+    out: pf_cuda.GpuSlice,
+    rb: Flux2ResBlock,
+    h: i32,
+    w_px: i32,
+    stream: u64,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let hw: i32 = h * w_px
+    let res_ptr: u64 = if rb.has_shortcut {
+        bf16_conv1x1(x, rb.shortcut, sc_buf, 0u64, hw, stream)?
+        sc_buf.ptr
+    } else {
+        x.ptr
+    }
+    let norm1_out: pf_cuda.GpuSlice = if rb.has_shortcut { x } else { tmp_a }
+    try { pf_kernels.groupnorm_silu_nhwc_bf16(x, rb.norm1.gamma.ptr, rb.norm1.beta.ptr, norm1_out, 1i32, hw, rb.conv1.cin, 32i32, 1e-6f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    bf16_conv3x3_s1(norm1_out, rb.conv1, tmp_b, 0u64, h, w_px, stream)?
+    try { pf_kernels.groupnorm_silu_nhwc_bf16(tmp_b, rb.norm2.gamma.ptr, rb.norm2.beta.ptr, tmp_a, 1i32, hw, rb.conv2.cin, 32i32, 1e-6f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    bf16_conv3x3_s1(tmp_a, rb.conv2, out, res_ptr, h, w_px, stream)?
+}
+
+priv fn flux2_decode_one(
+    vae: Flux2Vae,
+    buf_cur: pf_cuda.GpuSlice,
+    buf_nxt: pf_cuda.GpuSlice,
+    tmp_a: pf_cuda.GpuSlice,
+    tmp_b: pf_cuda.GpuSlice,
+    sc_buf: pf_cuda.GpuSlice,
+    lat_128: pf_cuda.GpuSlice,
+    rgb_out: pf_cuda.GpuSlice,
+    ph: i32, // packed 128-ch height (= H_img / 16)
+    pw: i32, // packed 128-ch width  (= W_img / 16)
+    is_ideogram46: bool,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    let stream: u64 = pf_cuda.compute_stream()
+    let lh: i32 = ph * 2i32 // 32-ch latent height (= H_img / 8)
+    let lw: i32 = pw * 2i32 // 32-ch latent width  (= W_img / 8)
+    let mid_hw: i32 = lh * lw
+
+    // 1. Optional Ideogram 4.6 inverse (z - shift)/scale + Flux2 BN denorm + 2x2 unpatchify (128ch -> 32ch) -> FP16!
+    let sc_ptr: u64 = if is_ideogram46 { vae.ideo_scale.ptr } else { 0u64 }
+    let sh_ptr: u64 = if is_ideogram46 { vae.ideo_shift.ptr } else { 0u64 }
+    try {
+        pf_kernels.flux2_patchify_bn_bf16(lat_128, tmp_b, vae.bn_mean, vae.bn_var, sc_ptr, sh_ptr, 1i32, ph, pw, true, stream)?
+        pf_kernels.bf16_to_f16(tmp_b, tmp_a, mid_hw.to_u64() * 32u64, stream)?
+    } catch { e => fail .Kernel(move e) }
+
+    // 2. post_quant_conv (32 -> 32) -> conv_in (32 -> 512) in PURE 85.7-TFLOPS FP16-F16!
+    f16_conv1x1(tmp_a, vae.post_quant_conv, tmp_b, 0u64, mid_hw, stream)?
+    f16_conv3x3_s1(tmp_b, vae.dec_conv_in, buf_cur, 0u64, lh, lw, stream)?
+
+    // 3. mid: block_1 -> attn_1 -> block_2
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_mid_b1, lh, lw, stream)?
+    try { pf_kernels.groupnorm_silu_nhwc_f16(buf_nxt, vae.dec_mid_attn.norm.gamma.ptr, vae.dec_mid_attn.norm.beta.ptr, tmp_a, 1i32, mid_hw, 512i32, 32i32, 1e-6f32, false, stream)? } catch { e => fail .Kernel(move e) }
+    let q_bytes: u64 = mid_hw.to_u64() * 512u64 * 2u64
+    let qb_al: u64 = pf_cuda.align_up(q_bytes, 256u64)
+    let q_buf = pf_cuda.GpuSlice { ptr: buf_cur.ptr, bytes: q_bytes }
+    let k_buf = pf_cuda.GpuSlice { ptr: buf_cur.ptr + qb_al, bytes: q_bytes }
+    let v_buf = pf_cuda.GpuSlice { ptr: buf_cur.ptr + qb_al * 2u64, bytes: q_bytes }
+    let attn_out = pf_cuda.GpuSlice { ptr: buf_cur.ptr + qb_al * 3u64, bytes: q_bytes }
+    f16_conv1x1(tmp_a, vae.dec_mid_attn.q, q_buf, 0u64, mid_hw, stream)?
+    f16_conv1x1(tmp_a, vae.dec_mid_attn.k, k_buf, 0u64, mid_hw, stream)?
+    f16_conv1x1(tmp_a, vae.dec_mid_attn.v, v_buf, 0u64, mid_hw, stream)?
+    let s_scratch = pf_cuda.GpuSlice { ptr: tmp_a.ptr, bytes: tmp_a.bytes + tmp_b.bytes }
+    f16_mid_attn_tiled(q_buf, k_buf, v_buf, attn_out, s_scratch, mid_hw, 512i32, 0.044194174f32, stream)?
+    f16_conv1x1(attn_out, vae.dec_mid_attn.proj_out, tmp_a, buf_nxt.ptr, mid_hw, stream)?
+    flux2_resblock_f16(tmp_a, buf_nxt, tmp_b, sc_buf, buf_cur, vae.dec_mid_b2, lh, lw, stream)?
+
+    // 4. up.3 (512 -> 512, up2x)
+    let h: i32 = lh
+    let w: i32 = lw
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up3.b0, h, w, stream)?
+    flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.dec_up3.b1, h, w, stream)?
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up3.b2, h, w, stream)?
+    try { pf_kernels.upsample2x_nhwc_f16(buf_nxt, tmp_a, 1i32, h, w, 512i32, stream)? } catch { e => fail .Kernel(move e) }
+    h = h * 2i32; w = w * 2i32
+    f16_conv3x3_s1(tmp_a, vae.dec_up3.upsample, buf_cur, 0u64, h, w, stream)?
+
+    // 5. up.2 (512 -> 512, up2x)
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up2.b0, h, w, stream)?
+    flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.dec_up2.b1, h, w, stream)?
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up2.b2, h, w, stream)?
+    try { pf_kernels.upsample2x_nhwc_f16(buf_nxt, tmp_a, 1i32, h, w, 512i32, stream)? } catch { e => fail .Kernel(move e) }
+    h = h * 2i32; w = w * 2i32
+    f16_conv3x3_s1(tmp_a, vae.dec_up2.upsample, buf_cur, 0u64, h, w, stream)?
+
+    // 6. up.1 (512 -> 256, up2x)
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up1.b0, h, w, stream)?
+    flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.dec_up1.b1, h, w, stream)?
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up1.b2, h, w, stream)?
+    try { pf_kernels.upsample2x_nhwc_f16(buf_nxt, tmp_a, 1i32, h, w, 256i32, stream)? } catch { e => fail .Kernel(move e) }
+    h = h * 2i32; w = w * 2i32
+    f16_conv3x3_s1(tmp_a, vae.dec_up1.upsample, buf_cur, 0u64, h, w, stream)?
+
+    // 7. up.0 (256 -> 128)
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up0.b0, h, w, stream)?
+    flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.dec_up0.b1, h, w, stream)?
+    flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.dec_up0.b2, h, w, stream)?
+
+    // 8. norm_out + SiLU -> conv_out (128 -> 3) -> RGB u8
+    try { pf_kernels.groupnorm_silu_nhwc_f16(buf_nxt, vae.dec_norm_out.gamma.ptr, vae.dec_norm_out.beta.ptr, tmp_a, 1i32, h * w, 128i32, 32i32, 1e-6f32, true, stream)? } catch { e => fail .Kernel(move e) }
+    f16_conv3x3_s1(tmp_a, vae.dec_conv_out, tmp_b, 0u64, h, w, stream)?
+    try { pf_kernels.vae_nhwc_to_rgb_u8(tmp_b, rgb_out, (h * w * 3i32).to_i64(), stream)? } catch { e => fail .Kernel(move e) }
+}
+
+/// Decodes `[B, ph, pw, 128]` BF16 latents (`ph = H/16, pw = W/16`) into `[B, ph*16, pw*16, 3]` RGB `u8`.
+/// Set `is_ideogram46 = true` for Ideogram 4.6 latents, `false` for FLUX.2 Klein 4B latents!
+/// Automatically uses seamless overlapped tiled decoding when `H*W > 1.1 MP` (e.g. `1536x1536` HQ)!
+pub fn decode_flux2_latents_to_rgb_u8(
+    vae: Flux2Vae,
+    mut work_arena: pf_cuda.VramArena,
+    lat_128_bf16: pf_cuda.GpuSlice,
+    rgb_u8_out: pf_cuda.GpuSlice,
+    batch: i32,
+    ph: i32,
+    pw: i32,
+    is_ideogram46: bool,
+    use_cuda_graph: bool,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    pf_cuda.arena_reset(mut work_arena)
+    let full_h: i32 = ph * 16i32
+    let full_w: i32 = pw * 16i32
+    let full_hw: u64 = full_h.to_u64() * full_w.to_u64()
+    let lat_img_bytes: u64 = ph.to_u64() * pw.to_u64() * 128u64 * 2u64
+    let rgb_img_bytes: u64 = full_hw * 3u64
+
+    // Seamless overlapped tiled decode for > 1.1 MP images (fits easily in 2.25 GiB work arena up to 4K!)
+    // Uses 2-strip tiling (1536x800 x 2 tiles!) on 1536x1536 HQ instead of 4 square tiles (~2x faster VAE!).
+    if full_hw > 1_100_000u64 {
+        let tile_pw: i32 = if pw <= 96i32 && ph > 56i32 { pw } else { 56i32 }
+        let tile_ph: i32 = if tile_pw == pw && pw > 64i32 { 50i32 } else { 56i32 }
+        let ov_p: i32 = if tile_pw == pw && pw > 64i32 { 4i32 } else { 8i32 }
+        let step_ph: i32 = tile_ph - ov_p
+        let step_pw: i32 = tile_pw - ov_p
+        let ys: Vec<i32> = []
+        let y0: i32 = 0i32
+        loop {
+            let cy: i32 = if y0 + tile_ph >= ph { if ph > tile_ph { ph - tile_ph } else { 0i32 } } else { y0 }
+            ys.push(cy)
+            if cy + tile_ph >= ph { break }
+            y0 += step_ph
+        }
+        let xs: Vec<i32> = []
+        let x0: i32 = 0i32
+        loop {
+            let cx: i32 = if x0 + tile_pw >= pw { if pw > tile_pw { pw - tile_pw } else { 0i32 } } else { x0 }
+            xs.push(cx)
+            if cx + tile_pw >= pw { break }
+            x0 += step_pw
+        }
+
+        let max_th: i32 = if ph < tile_ph { ph } else { tile_ph }
+        let max_tw: i32 = if pw < tile_pw { pw } else { tile_pw }
+        let t_hw: u64 = (max_th * 16i32).to_u64() * (max_tw * 16i32).to_u64()
+        let act_256: u64 = t_hw * 256u64 * 2u64
+        let act_128: u64 = t_hw * 128u64 * 2u64
+        let buf_cur: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_256)? } catch { e => fail .Cuda(move e) }
+        let buf_nxt: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+        let tmp_a: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_256)? } catch { e => fail .Cuda(move e) }
+        let tmp_b: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+        let sc_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+        let t_lat_gpu: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, max_th.to_u64() * max_tw.to_u64() * 128u64 * 2u64)? } catch { e => fail .Cuda(move e) }
+        let t_rgb_gpu: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, t_hw * 3u64)? } catch { e => fail .Cuda(move e) }
+
+        let row_src_b: u64 = pw.to_u64() * 128u64 * 2u64
+        let row_tile_b: u64 = max_tw.to_u64() * 128u64 * 2u64
+        let ov_px: f32 = (ov_p * 16i32).to_f32()
+        let t_h_px: i32 = max_th * 16i32
+        let t_w_px: i32 = max_tw * 16i32
+        let t_host: Vec<u8> = Vec.with_capacity<u8>(t_hw * 3u64)
+        for _ in 0u64..(t_hw * 3u64) { t_host.push(0u8) }
+
+        for b in 0i32..batch {
+            let src_b_ptr: u64 = lat_128_bf16.ptr + b.to_u64() * lat_img_bytes
+            let out_host: Vec<u8> = Vec.with_capacity<u8>(rgb_img_bytes)
+            for _ in 0u64..rgb_img_bytes { out_host.push(0u8) }
+
+            // Fast-path 2-strip vertical stitch (e.g. 1536x1536 HQ): direct copy for 96% non-overlap rows, linear blend ONLY on 64-row seam!
+            if xs.len() == 1u64 && ys.len() == 2u64 && max_tw == pw {
+                let row_rgb_b: u64 = full_w.to_u64() * 3u64
+                let py_top: i32 = ys[0u64] // 0
+                let py_bot: i32 = ys[1u64]
+                let seam_y0: i32 = py_bot * 16i32
+                let seam_y1: i32 = (py_top + max_th) * 16i32
+                let seam_h: i32 = seam_y1 - seam_y0
+
+                // Tile 0 (top strip)
+                for r in 0i32..max_th {
+                    let s_off: u64 = (py_top + r).to_u64() * row_src_b
+                    let d_off: u64 = r.to_u64() * row_tile_b
+                    try { pf_cuda.copy_d2d_async(t_lat_gpu.ptr + d_off, src_b_ptr + s_off, row_tile_b)? } catch { e => fail .Cuda(move e) }
+                }
+                flux2_decode_one(vae, buf_cur, buf_nxt, tmp_a, tmp_b, sc_buf, t_lat_gpu, t_rgb_gpu, max_th, max_tw, is_ideogram46)?
+                pf_cuda.sync()
+                try { pf_cuda.copy_d2h_bytes(mut out_host.items.slice_mut(0u64, t_hw * 3u64), t_rgb_gpu)? } catch { e => fail .Cuda(move e) }
+
+                // Tile 1 (bottom strip)
+                for r in 0i32..max_th {
+                    let s_off: u64 = (py_bot + r).to_u64() * row_src_b
+                    let d_off: u64 = r.to_u64() * row_tile_b
+                    try { pf_cuda.copy_d2d_async(t_lat_gpu.ptr + d_off, src_b_ptr + s_off, row_tile_b)? } catch { e => fail .Cuda(move e) }
+                }
+                flux2_decode_one(vae, buf_cur, buf_nxt, tmp_a, tmp_b, sc_buf, t_lat_gpu, t_rgb_gpu, max_th, max_tw, is_ideogram46)?
+                pf_cuda.sync()
+                try { pf_cuda.copy_d2h_bytes(mut t_host.items.slice_mut(0u64, t_hw * 3u64), t_rgb_gpu)? } catch { e => fail .Cuda(move e) }
+
+                // Blend ONLY the 64-row seam, direct copy bottom non-overlap rows!
+                let inv_sh: f32 = 1.0f32 / (if seam_h > 0i32 { seam_h.to_f32() } else { 1.0f32 })
+                for ty in 0i32..seam_h {
+                    let w1: f32 = (ty.to_f32() + 0.5f32) * inv_sh
+                    let w0: f32 = 1.0f32 - w1
+                    let dst_base: u64 = (seam_y0 + ty).to_u64() * row_rgb_b
+                    let src_base: u64 = ty.to_u64() * row_rgb_b
+                    for k in 0u64..row_rgb_b {
+                        let v: f32 = out_host[dst_base + k].to_f32() * w0 + t_host[src_base + k].to_f32() * w1 + 0.5f32
+                        out_host[dst_base + k] = (if v > 255.0f32 { 255i32 } else { v.to_i32() }).to_u8()
+                    }
+                }
+                for ty in seam_h..t_h_px {
+                    let dst_base: u64 = (seam_y0 + ty).to_u64() * row_rgb_b
+                    let src_base: u64 = ty.to_u64() * row_rgb_b
+                    for k in 0u64..row_rgb_b {
+                        out_host[dst_base + k] = t_host[src_base + k]
+                    }
+                }
+                let dst_b = pf_cuda.GpuSlice { ptr: rgb_u8_out.ptr + b.to_u64() * rgb_img_bytes, bytes: rgb_img_bytes }
+                try { pf_cuda.copy_h2d_bytes(dst_b, out_host.view_of())? } catch { e => fail .Cuda(move e) }
+                continue
+            }
+
+            let acc_r: Vec<f32> = Vec.with_capacity<f32>(full_hw * 3u64)
+            let acc_w: Vec<f32> = Vec.with_capacity<f32>(full_hw)
+            for _ in 0u64..(full_hw * 3u64) { acc_r.push(0.0f32) }
+            for _ in 0u64..full_hw { acc_w.push(0.0f32) }
+
+            for yi in 0u64..ys.len() {
+                let py0: i32 = ys[yi]
+                for xi in 0u64..xs.len() {
+                    let px0: i32 = xs[xi]
+                    // Copy [max_th, max_tw, 128] tile slice from full latent
+                    for r in 0i32..max_th {
+                        let s_off: u64 = (py0 + r).to_u64() * row_src_b + px0.to_u64() * 256u64
+                        let d_off: u64 = r.to_u64() * row_tile_b
+                        try { pf_cuda.copy_d2d_async(t_lat_gpu.ptr + d_off, src_b_ptr + s_off, row_tile_b)? } catch { e => fail .Cuda(move e) }
+                    }
+                    flux2_decode_one(vae, buf_cur, buf_nxt, tmp_a, tmp_b, sc_buf, t_lat_gpu, t_rgb_gpu, max_th, max_tw, is_ideogram46)?
+                    pf_cuda.sync()
+                    try { pf_cuda.copy_d2h_bytes(mut t_host.items.slice_mut(0u64, t_hw * 3u64), t_rgb_gpu)? } catch { e => fail .Cuda(move e) }
+
+                    let oy0: i32 = py0 * 16i32
+                    let ox0: i32 = px0 * 16i32
+                    let has_top: bool = py0 > 0i32
+                    let has_bot: bool = py0 + max_th < ph
+                    let has_lft: bool = px0 > 0i32
+                    let has_rgt: bool = px0 + max_tw < pw
+                    for ty in 0i32..t_h_px {
+                        let wy: f32 = 1.0f32
+                        if has_top && ty.to_f32() < ov_px {
+                            let f: f32 = (ty.to_f32() + 0.5f32) / ov_px
+                            if f < wy { wy = f }
+                        }
+                        if has_bot && (t_h_px - 1i32 - ty).to_f32() < ov_px {
+                            let f: f32 = ((t_h_px - 1i32 - ty).to_f32() + 0.5f32) / ov_px
+                            if f < wy { wy = f }
+                        }
+                        let dst_row: u64 = (oy0 + ty).to_u64() * full_w.to_u64()
+                        let src_row: u64 = ty.to_u64() * t_w_px.to_u64()
+                        for tx in 0i32..t_w_px {
+                            let wx: f32 = 1.0f32
+                            if has_lft && tx.to_f32() < ov_px {
+                                let f: f32 = (tx.to_f32() + 0.5f32) / ov_px
+                                if f < wx { wx = f }
+                            }
+                            if has_rgt && (t_w_px - 1i32 - tx).to_f32() < ov_px {
+                                let f: f32 = ((t_w_px - 1i32 - tx).to_f32() + 0.5f32) / ov_px
+                                if f < wx { wx = f }
+                            }
+                            let w_f: f32 = wy * wx
+                            let di: u64 = dst_row + (ox0 + tx).to_u64()
+                            let si: u64 = (src_row + tx.to_u64()) * 3u64
+                            let d3: u64 = di * 3u64
+                            acc_r[d3] = acc_r[d3] + t_host[si].to_f32() * w_f
+                            acc_r[d3 + 1u64] = acc_r[d3 + 1u64] + t_host[si + 1u64].to_f32() * w_f
+                            acc_r[d3 + 2u64] = acc_r[d3 + 2u64] + t_host[si + 2u64].to_f32() * w_f
+                            acc_w[di] = acc_w[di] + w_f
+                        }
+                    }
+                }
+            }
+
+            for p in 0u64..full_hw {
+                let inv_w: f32 = if acc_w[p] > 1e-6f32 { 1.0f32 / acc_w[p] } else { 1.0f32 }
+                let p3: u64 = p * 3u64
+                for c in 0u64..3u64 {
+                    let v: f32 = acc_r[p3 + c] * inv_w + 0.5f32
+                    let iv: i32 = if v < 0.0f32 { 0i32 } else if v > 255.0f32 { 255i32 } else { v.to_i32() }
+                    out_host[p3 + c] = iv.to_u8()
+                }
+            }
+            let dst_b = pf_cuda.GpuSlice { ptr: rgb_u8_out.ptr + b.to_u64() * rgb_img_bytes, bytes: rgb_img_bytes }
+            try { pf_cuda.copy_h2d_bytes(dst_b, out_host.view_of())? } catch { e => fail .Cuda(move e) }
+        }
+        return
+    }
+
+    let act_256: u64 = full_hw * 256u64 * 2u64
+    let act_128: u64 = full_hw * 128u64 * 2u64
+    // Both `buf_cur` and `tmp_a` need `act_256` (up.1 upsample2x writes 256ch at full res into `tmp_a` & up.0.b0 norm writes 256ch into `tmp_a`!)
+    let buf_cur: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_256)? } catch { e => fail .Cuda(move e) }
+    let buf_nxt: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+    let tmp_a: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_256)? } catch { e => fail .Cuda(move e) }
+    let tmp_b: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+    let sc_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+
+    if use_cuda_graph && batch > 1i32 {
+        let lat_slot: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, lat_img_bytes)? } catch { e => fail .Cuda(move e) }
+        let rgb_slot: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, rgb_img_bytes)? } catch { e => fail .Cuda(move e) }
+        try { pf_cuda.copy_d2d_async(lat_slot.ptr, lat_128_bf16.ptr, lat_img_bytes)? } catch { e => fail .Cuda(move e) }
+        flux2_decode_one(vae, buf_cur, buf_nxt, tmp_a, tmp_b, sc_buf, lat_slot, rgb_slot, ph, pw, is_ideogram46)?
+        pf_cuda.sync()
+
+        try { pf_cuda.graph_begin()? } catch { e => fail .Cuda(move e) }
+        flux2_decode_one(vae, buf_cur, buf_nxt, tmp_a, tmp_b, sc_buf, lat_slot, rgb_slot, ph, pw, is_ideogram46)?
+        let graph: pf_cuda.CudaGraph = try { pf_cuda.graph_end()? } catch { e => fail .Cuda(move e) }
+        defer pf_cuda.graph_destroy(move graph)
+
+        for b in 0i32..batch {
+            try {
+                pf_cuda.copy_d2d_async(lat_slot.ptr, lat_128_bf16.ptr + b.to_u64() * lat_img_bytes, lat_img_bytes)?
+                pf_cuda.graph_launch(graph)?
+                pf_cuda.copy_d2d_async(rgb_u8_out.ptr + b.to_u64() * rgb_img_bytes, rgb_slot.ptr, rgb_img_bytes)?
+            } catch { e => fail .Cuda(move e) }
+        }
+    } else {
+        for b in 0i32..batch {
+            let ls = pf_cuda.GpuSlice { ptr: lat_128_bf16.ptr + b.to_u64() * lat_img_bytes, bytes: lat_img_bytes }
+            let rs = pf_cuda.GpuSlice { ptr: rgb_u8_out.ptr + b.to_u64() * rgb_img_bytes, bytes: rgb_img_bytes }
+            flux2_decode_one(vae, buf_cur, buf_nxt, tmp_a, tmp_b, sc_buf, ls, rs, ph, pw, is_ideogram46)?
+        }
+    }
+}
+
+/// Encodes `[B, H_px, W_px, 3]` RGB `u8` (`H_px, W_px` multiples of 16) into `[B, H_px/16, W_px/16, 128]` BF16 latents!
+/// Applies 2x2 patchify + Flux2 128-ch BatchNorm + optional Ideogram 4.6 `(scale, shift)`.
+/// Powers 1-4 Reference Image Multi-Edit & Inpainting for BOTH **FLUX.2 Klein 4B** and **Ideogram 4.6**!
+pub fn encode_rgb_u8_to_flux2_latents(
+    vae: Flux2Vae,
+    mut work_arena: pf_cuda.VramArena,
+    rgb_u8_in: pf_cuda.GpuSlice,
+    lat_128_out: pf_cuda.GpuSlice,
+    batch: i32,
+    h_px: i32,
+    w_px: i32,
+    is_ideogram46: bool,
+) needs { pf_cuda.CudaApi } fails { VaeNextError } {
+    pf_cuda.arena_reset(mut work_arena)
+    let stream: u64 = pf_cuda.compute_stream()
+    let full_hw: u64 = h_px.to_u64() * w_px.to_u64()
+    let act_128: u64 = full_hw * 128u64 * 2u64
+    let col_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, 128u64 * 1024u64 * 1024u64)? } catch { e => fail .Cuda(move e) }
+    let buf_cur: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+    let buf_nxt: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+    let tmp_a: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+    let tmp_b: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+    let sc_buf: pf_cuda.GpuSlice = try { pf_cuda.arena_alloc(mut work_arena, act_128)? } catch { e => fail .Cuda(move e) }
+
+    let ph: i32 = h_px / 16i32
+    let pw: i32 = w_px / 16i32
+    let rgb_img_bytes: u64 = full_hw * 3u64
+    let lat_img_bytes: u64 = ph.to_u64() * pw.to_u64() * 128u64 * 2u64
+    let sc_ptr: u64 = if is_ideogram46 { vae.ideo_scale.ptr } else { 0u64 }
+    let sh_ptr: u64 = if is_ideogram46 { vae.ideo_shift.ptr } else { 0u64 }
+
+    for b in 0i32..batch {
+        let rgb_b = pf_cuda.GpuSlice { ptr: rgb_u8_in.ptr + b.to_u64() * rgb_img_bytes, bytes: rgb_img_bytes }
+        let lat_b = pf_cuda.GpuSlice { ptr: lat_128_out.ptr + b.to_u64() * lat_img_bytes, bytes: lat_img_bytes }
+
+        try { pf_kernels.rgb_u8_to_nhwc_f16(rgb_b, tmp_a, rgb_img_bytes.to_i64(), 1.0f32 / 127.5f32, -1.0f32, stream)? } catch { e => fail .Kernel(move e) }
+        f16_conv3x3_s1(tmp_a, vae.enc_conv_in, buf_cur, 0u64, h_px, w_px, stream)?
+
+        let h: i32 = h_px; let w: i32 = w_px
+        flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.enc_down0.b0, h, w, stream)?
+        flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.enc_down0.b1, h, w, stream)?
+        f16_conv3x3_s2_asym(col_buf, buf_cur, vae.enc_down0.downsample, buf_nxt, h, w, stream)?
+        h = h / 2i32; w = w / 2i32
+
+        flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.enc_down1.b0, h, w, stream)?
+        flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.enc_down1.b1, h, w, stream)?
+        f16_conv3x3_s2_asym(col_buf, buf_nxt, vae.enc_down1.downsample, buf_cur, h, w, stream)?
+        h = h / 2i32; w = w / 2i32
+
+        flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.enc_down2.b0, h, w, stream)?
+        flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.enc_down2.b1, h, w, stream)?
+        f16_conv3x3_s2_asym(col_buf, buf_cur, vae.enc_down2.downsample, buf_nxt, h, w, stream)?
+        h = h / 2i32; w = w / 2i32
+
+        flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.enc_down3.b0, h, w, stream)?
+        flux2_resblock_f16(buf_cur, tmp_a, tmp_b, sc_buf, buf_nxt, vae.enc_down3.b1, h, w, stream)?
+
+        // mid
+        flux2_resblock_f16(buf_nxt, tmp_a, tmp_b, sc_buf, buf_cur, vae.enc_mid_b1, h, w, stream)?
+        let mid_hw: i32 = h * w
+        try { pf_kernels.groupnorm_silu_nhwc_f16(buf_cur, vae.enc_mid_attn.norm.gamma.ptr, vae.enc_mid_attn.norm.beta.ptr, tmp_a, 1i32, mid_hw, 512i32, 32i32, 1e-6f32, false, stream)? } catch { e => fail .Kernel(move e) }
+        let q_bytes: u64 = mid_hw.to_u64() * 512u64 * 2u64
+        let qb_al: u64 = pf_cuda.align_up(q_bytes, 256u64)
+        let q_buf = pf_cuda.GpuSlice { ptr: buf_nxt.ptr, bytes: q_bytes }
+        let k_buf = pf_cuda.GpuSlice { ptr: buf_nxt.ptr + qb_al, bytes: q_bytes }
+        let v_buf = pf_cuda.GpuSlice { ptr: buf_nxt.ptr + qb_al * 2u64, bytes: q_bytes }
+        let attn_out = pf_cuda.GpuSlice { ptr: buf_nxt.ptr + qb_al * 3u64, bytes: q_bytes }
+        f16_conv1x1(tmp_a, vae.enc_mid_attn.q, q_buf, 0u64, mid_hw, stream)?
+        f16_conv1x1(tmp_a, vae.enc_mid_attn.k, k_buf, 0u64, mid_hw, stream)?
+        f16_conv1x1(tmp_a, vae.enc_mid_attn.v, v_buf, 0u64, mid_hw, stream)?
+        let s_scratch = pf_cuda.GpuSlice { ptr: tmp_a.ptr, bytes: tmp_a.bytes + tmp_b.bytes }
+        f16_mid_attn_tiled(q_buf, k_buf, v_buf, attn_out, s_scratch, mid_hw, 512i32, 0.044194174f32, stream)?
+        f16_conv1x1(attn_out, vae.enc_mid_attn.proj_out, tmp_a, buf_cur.ptr, mid_hw, stream)?
+        flux2_resblock_f16(tmp_a, buf_cur, tmp_b, sc_buf, buf_nxt, vae.enc_mid_b2, h, w, stream)?
+
+        // norm_out + SiLU -> conv_out (512 -> 64) -> quant_conv (64 -> 64) -> f16->bf16 -> mean(32) -> 2x2 patchify + BN (+ Ideogram scale/shift)!
+        try { pf_kernels.groupnorm_silu_nhwc_f16(buf_nxt, vae.enc_norm_out.gamma.ptr, vae.enc_norm_out.beta.ptr, tmp_a, 1i32, mid_hw, 512i32, 32i32, 1e-6f32, true, stream)? } catch { e => fail .Kernel(move e) }
+        f16_conv3x3_s1(tmp_a, vae.enc_conv_out, tmp_b, 0u64, h, w, stream)?
+        f16_conv1x1(tmp_b, vae.quant_conv, buf_cur, 0u64, mid_hw, stream)?
+        try { pf_kernels.f16_to_bf16(buf_cur, tmp_a, mid_hw.to_u64() * 64u64, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.moments_split_norm_bf16(tmp_a, tmp_b, 0u64, 0u64, mid_hw, 32i32, false, stream)? } catch { e => fail .Kernel(move e) }
+        try { pf_kernels.flux2_patchify_bn_bf16(tmp_b, lat_b, vae.bn_mean, vae.bn_var, sc_ptr, sh_ptr, 1i32, ph, pw, false, stream)? } catch { e => fail .Kernel(move e) }
+    }
+}

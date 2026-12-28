@@ -1,0 +1,688 @@
+namespace blood3d_core
+
+// Pure Blood ComfyUI API Workflow Builders.
+// Replaces both Rust comfyui-core/src/workflow.rs AND Python LocalAMD-LLM/dashboard/workflows.py.
+// Supports:
+//  - 2D Txt2Img / Img2Img + multi-LoRA chaining (Z-Image-Turbo, FLUX.2-Klein, Checkpoints)
+//  - Stage 0A / 0B / 0C Clean-3D & Single-Photo 4-View T-Pose Turnaround Synthesis
+//    with SHA-256 cached Qwen3-8B embeddings AND inferred Qwen4-VL character descriptions
+//  - Single-View & 4-View Pixal3D Multi-View / TRELLIS.2 + Direct3D-v3 1.1 + Blood-ROCm UltraTex 4K PBR
+//  - Comfy Tatami Seamless 5-Map PBR Material Extraction
+
+fn jstr(s: str) -> str { std.json.encode(s) }
+
+fn hex_byte(b: u8) -> str {
+    let lut = "0123456789abcdef"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    "${lut[hi..(hi + 1u64)]}${lut[lo..(lo + 1u64)]}"
+}
+
+pub fn sha256_prefix12(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    for i in 0..6u64 {
+        out.push_str(hex_byte(digest[i]))
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn find_cached_stage0_embedding(embeddings_dir: str, prompt_text: str) -> Option<str> needs { std.sys.Fs } {
+    let h = sha256_prefix12(prompt_text)
+    let entries = try { std.sys.Fs.list(embeddings_dir)? } catch { _ => return .None }
+    let suffix = "_${h}.safetensors"
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("flux2_klein_") && name.ends_with(suffix) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn resolve_seed(seed: Option<i64>, now_ns: u64) -> u64 {
+    if seed is .Some(s) {
+        if s >= 0i64 {
+            return s.to_u64()
+        }
+    }
+    let z = now_ns + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    ((z ^ (z >> 31u64)) & 0x7fffffffu64)
+}
+
+pub fn resolve_style_directive(user_style: str, user_prompt: str, inferred: InferredCharacterSpec) -> (str, str, str) {
+    let raw_hint = if !user_style.trim().is_empty() {
+        user_style.trim().clone()
+    } else {
+        user_prompt.trim().clone()
+    }
+    let low = raw_hint.lower()
+
+    // 1. Explicit user style override takes top priority (e.g., "hyper realistic anime", "cel shaded", "Pixar", "Arcane")!
+    if !low.is_empty() {
+        if low.contains("hyper realistic anime") || low.contains("hyperrealistic anime") || low.contains("hyper-realistic anime") || (low.contains("realistic") && low.contains("anime")) {
+            return (
+                "Hyper-realistic 3D anime film character render (Final Fantasy VII Rebirth / Unreal Engine 5 MetaHuman-anime cinematic quality, preserving the reference character's exact anime facial appeal, eye design, proportions, colors, and outfit while elevating every surface to photorealistic cinematic fidelity)",
+                "ultra-fine individual hair strands with anisotropic sheen, soft subsurface scattering on skin, tactile micro-plush stylized fur, realistic woven fabric cloth folds, authentic stitched leather grain, and crisp physically accurate reflections on eyes and metal hardware",
+                "flat cartoon, cel-shaded, vinyl toy, funko pop, plastic doll, low-poly, clay figurine, 2D black ink outlines",
+            )
+        }
+        if low.contains("cel") || low.contains("toon") || low.contains("npr") || low.contains("guilty gear") || low.contains("2d") || low.contains("hand painted") || low.contains("hand-painted") {
+            return (
+                "High-craft stylized cel-shaded hand-painted 3D anime character render (Guilty Gear Strive / Hi-Fi Rush / top-tier VRChat & Blender NPR-PBR stylized anime sculpt, faithfully preserving the reference illustration's exact graphic cel-shading, warm color blocks, bold expressive silhouettes, and sculpted fur/hair tufts)",
+                "clean hand-painted graphic anime textures, smooth matte cel-inspired fur and fabric shading, bold crisp sculpted anime hair locks with warm painted specular bands, soft sculpted fur tufts, and glossy expressive eyes — zero noisy photorealistic micro-fur or harsh leather grain",
+                "photorealistic skin pores, realistic shaggy animal fur, noisy hyper-realistic leather grain, vinyl toy, funko pop, heavy 2D black ink outline strokes",
+            )
+        }
+        if low.contains("photoreal") || low.contains("live action") || low.contains("realistic") {
+            return (
+                "Photorealistic cinematic VFX 3D character render (feature-film Houdini/Arnold/UE5 realistic CGI character faithfully preserving the reference character's exact species identity, colors, and costume)",
+                "photorealistic PBR surfaces, fine micro-textured fur/skin with subsurface scattering, realistic woven fabrics, genuine weathered leather, and physically accurate reflections",
+                "cartoon, cel-shaded, vinyl toy, plastic figurine, chibi, 2D ink outlines",
+            )
+        }
+        if low.contains("pixar") || low.contains("disney") || low.contains("dreamworks") {
+            return (
+                "Feature-film animated 3D character render (Pixar / DreamWorks theatrical CGI look with charming expressive appeal, faithfully preserving the reference character's exact design, eyes, proportions, and colors)",
+                "cinematic soft groomed stylized fur, warm subsurface scattering, rich tactile woven fabrics, appealing sculpted forms, and luminous cinematic studio lighting",
+                "flat plastic vinyl toy, funko pop, harsh anime ink lines, gritty photorealism",
+            )
+        }
+        if low.contains("arcane") || low.contains("painterly") {
+            return (
+                "Hand-painted stylized 3D character render (Arcane / Fortiche painterly brush-stroked 3D character art faithfully preserving the reference character's exact likeness, colors, and outfit)",
+                "expressive painterly hand-painted diffuse brushwork, crisp sculpted silhouettes, rich warm-cool stylized color shading, and tactile painted fabrics and leather",
+                "plastic vinyl toy, flat untextured clay, noisy photorealism, 2D ink outlines",
+            )
+        }
+        // Any other custom user style phrase -> inject directly as primary target style!
+        return (
+            "High-craft 3D character render in the exact requested style: ${raw_hint} — faithfully translating the reference character's exact identity, face, eyes, proportions, colors, and outfit into ${raw_hint}",
+            if !inferred.material_finish.is_empty() { inferred.material_finish.clone() } else { "authentic high-craft 3D materials, crisp sculpted hair locks, and natural cloth folds tailored to ${raw_hint}" },
+            if !inferred.style_negative.is_empty() { inferred.style_negative.clone() } else { "cheap plastic vinyl toy, funko pop, 2D black ink outlines" },
+        )
+    }
+
+    // 2. No explicit user style override -> use VLM-inferred style directly from the reference image!
+    if inferred.inferred && !inferred.target_3d_style.is_empty() {
+        let mat = if !inferred.material_finish.is_empty() {
+            inferred.material_finish.clone()
+        } else {
+            "clean stylized hand-painted 3D shading faithfully matching the reference image's exact artistic medium, surface softness, and color harmony"
+        }
+        let neg = if !inferred.style_negative.is_empty() {
+            inferred.style_negative.clone()
+        } else {
+            "cheap plastic vinyl toy, funko pop, chibi distortion, 2D black ink outlines"
+        }
+        return (inferred.target_3d_style.clone(), mat, neg)
+    }
+
+    // 3. Universal high-taste fallback that preserves the reference image's own art style & proportions
+    (
+        "High-craft stylized 3D character render that faithfully preserves the EXACT artistic style, shading sensibility, appeal, and proportions of the reference image (translating 2D illustrations into clean hand-painted stylized anime/game 3D rather than generic plastic toys or unwanted photorealism)",
+        "clean hand-painted stylized PBR materials matching the reference image's exact surface look, crisp sculpted layered hair locks, natural stylish cloth folds, velvety matte fur and fabrics, and expressive glossy eyes",
+        "cheap plastic vinyl toy, funko pop, chunky chibi distortion, inflated balloon sleeves, 2D black ink outlines",
+    )
+}
+
+pub fn stage0_prompt_front(subject_kind: str, rig_pose: str, inferred: InferredCharacterSpec, user_style: str = "", user_prompt: str = "") -> str {
+    if subject_kind == "prop" {
+        return "Convert this 2D object or game prop illustration into a clean, high-end 3D game asset studio render (crisp Blender Cycles PBR 3D prop render with accurate metallic/roughness material response). Strictly preserve the exact camera angle, perspective, silhouette, proportions, surface details, decals, patterns, and original colors from the reference image — never rotate or change the viewpoint. Completely remove all 2D black ink outlines, sketchy lineart, and drawing artifacts. Soft even neutral studio lighting with smooth PBR shading, no harsh cast shadows, centered on a pure solid white background."
+    }
+    let (tgt_style, mat_fin, _) = resolve_style_directive(user_style, user_prompt, inferred)
+    let prop_clause = if !inferred.proportions_style.is_empty() {
+        " Proportions & silhouette: ${inferred.proportions_style}."
+    } else {
+        ""
+    }
+    let base = "${tgt_style}. Surface & materials: ${mat_fin}.${prop_clause} Strictly preserve the reference character's EXACT identity, facial likeness, expressive eyes and eyelashes, hair silhouette, warm color palette, species anatomy, and outfit design with 1:1 fidelity. Completely remove all 2D black ink outlines, sketchy lineart, indoor room background, furniture, and text."
+    let pose = if rig_pose == "t_pose" {
+        " Show the ENTIRE FULL BODY from head to toe including full legs and complete footwear/boots/paws down to the soles on the ground, standing symmetrically in a clean 3D rigging T-POSE: both arms extended horizontally straight out to the left and right at 90 degrees from the torso, open flat palms facing down, legs straight and slightly apart with clear space between the legs, standing upright facing directly forward on a clean uniform light-neutral studio background."
+    } else if rig_pose == "a_pose" {
+        " Show the ENTIRE FULL BODY from head to toe including full legs and complete footwear/boots/paws, standing symmetrically in a graceful 3D rigging A-POSE: both arms angled smoothly downward and outward at 38 degrees away from the hips with natural folded sleeves and open fingers, legs straight and slightly apart, standing upright facing directly forward on a clean uniform light-neutral studio background."
+    } else {
+        " Centered straight front view on a clean uniform light-neutral studio background."
+    }
+    if inferred.inferred && !inferred.front_details.is_empty() {
+        return "${base}${pose} Character details to preserve and complete faithfully: ${inferred.front_details}. Footwear: ${inferred.footwear_note}."
+    }
+    "${base}${pose}"
+}
+
+pub fn stage0_prompt_inferred_back(rig_pose: str, inferred: InferredCharacterSpec, has_explicit_back: bool, user_style: str = "", user_prompt: str = "") -> str {
+    let (tgt_style, mat_fin, _) = resolve_style_directive(user_style, user_prompt, inferred)
+    let base = if has_explicit_back {
+        "Convert the first image (the straight BACK VIEW of this character) into ${tgt_style}, matching the exact materials (${mat_fin}), colors, proportions, height, and studio lighting of the second 3D render. Strictly preserve the exact back-view layout, hair silhouette, ears, antennae, wings, tail, back clothing details, and footwear with zero recoloring and zero 2D black ink outlines."
+    } else {
+        "Render the straight orthographic BACK VIEW (seen directly from behind, 180 degrees opposite) of the exact 3D character shown in the first 3D studio render (and original character reference in the second image), in ${tgt_style} with ${mat_fin}. Match exact height, proportions, camera scale, hair color, fur/skin colors, outfit colors, and soft neutral studio lighting on a uniform light-neutral studio background with zero 2D black outlines."
+    }
+    let pose = if rig_pose == "t_pose" {
+        " Standing symmetrically in the exact matching 3D rigging T-POSE from head to toe: both arms extended horizontally straight out at 90 degrees, legs straight and slightly apart, complete boots/feet matching the front render, facing directly AWAY from the camera on a clean uniform light-neutral studio background."
+    } else if rig_pose == "a_pose" {
+        " Standing symmetrically in the exact matching 3D rigging A-POSE from head to toe: both arms angled smoothly downward and outward at 38 degrees, legs straight and slightly apart, facing directly AWAY from the camera on a clean uniform light-neutral studio background."
+    } else {
+        " Centered straight back view facing directly away from the camera on a clean uniform light-neutral studio background."
+    }
+    if inferred.inferred && !inferred.back_details.is_empty() {
+        return "${base}${pose} Back view anatomy and outfit details: ${inferred.back_details}."
+    }
+    "${base}${pose}"
+}
+
+pub fn stage0_prompt_inferred_side(rig_pose: str, inferred: InferredCharacterSpec, has_explicit_side: bool, user_style: str = "", user_prompt: str = "") -> str {
+    let (tgt_style, mat_fin, _) = resolve_style_directive(user_style, user_prompt, inferred)
+    let base = if has_explicit_side {
+        "Convert the first image (the straight orthographic SIDE PROFILE VIEW of this character) into ${tgt_style} with ${mat_fin}, matching the exact proportions, height, and studio lighting of the second 3D render. Completely remove all 2D black outlines."
+    } else {
+        "Render the straight orthographic LEFT SIDE PROFILE VIEW (facing strictly left, 90 degrees side view) of the exact 3D character shown in the first 3D studio render (and original character reference in the second image), in ${tgt_style} with ${mat_fin}. Match exact height, head-to-toe vertical alignment, hair/fur/outfit colors, and soft neutral studio lighting on a clean uniform light-neutral studio background with zero 2D black outlines."
+    }
+    let pose = if rig_pose == "t_pose" {
+        " Show the ENTIRE FULL BODY from head to toe in a clean orthographic side profile aligned in height with the front render: the near arm extends straight toward the camera (foreshortened at shoulder height, with NO arm hanging down over the waist or hips) so the full chest, waist, belt/pouches, back wings, tail/abdomen curvature, and legs/boots profile remain 100% clear and unobstructed on a clean uniform light-neutral studio background."
+    } else {
+        " Show the ENTIRE FULL BODY from head to toe in a clean orthographic side profile aligned in height with the front render in matching 38-degree A-pose (near arm angled slightly outward toward camera so bust, waist, hip pouch, back wings, tail curve, and boots remain clear) on a clean uniform light-neutral studio background."
+    }
+    if inferred.inferred && !inferred.side_details.is_empty() {
+        return "${base}${pose} Side profile anatomy and silhouette details: ${inferred.side_details}."
+    }
+    "${base}${pose}"
+}
+
+/// Build FLUX.2-Klein 9B Stage-0 Clean-3D / Turnaround Synthesis ComfyUI prompt graph JSON.
+/// Automatically uses cached Qwen3-8B conditioning if exact SHA-256 prompt match exists.
+pub fn build_stage0_workflow_json(
+    embeddings_dir: str,
+    ref_images: Vec<str>,
+    prompt_text: str,
+    width: u64,
+    height: u64,
+    steps: u64,
+    cfg: f64,
+    seed: u64,
+    filename_prefix: str,
+) -> str needs { std.sys.Fs } {
+    let pos_cached = find_cached_stage0_embedding(embeddings_dir, prompt_text)
+    let neg_cached = find_cached_stage0_embedding(embeddings_dir, "")
+
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{")
+    b.push_str(r#""1":{"class_type":"UNETLoader","inputs":{"unet_name":"flux-2-klein-base-9b_int8_convrot.safetensors","weight_dtype":"default"}},"#)
+    b.push_str(r#""3":{"class_type":"VAELoader","inputs":{"vae_name":"ultratex_flux2_vae_fp32.safetensors"}},"#)
+
+    if pos_cached is .Some(pc) {
+        if neg_cached is .Some(nc) {
+            b.push_str("\"4\":{\"class_type\":\"ConditioningLoader\",\"inputs\":{\"conditioning_name\":${jstr(pc)}}},")
+            b.push_str("\"5\":{\"class_type\":\"ConditioningLoader\",\"inputs\":{\"conditioning_name\":${jstr(nc)}}},")
+        } else {
+            b.push_str(r#""2":{"class_type":"CLIPLoader","inputs":{"clip_name":"qwen_3_8b_fp8mixed.safetensors","type":"flux2","device":"default"}},"#)
+            b.push_str("\"4\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"clip\":[\"2\",0],\"text\":${jstr(prompt_text)}}},")
+            b.push_str(r#""5":{"class_type":"CLIPTextEncode","inputs":{"clip":["2",0],"text":""}},"#)
+        }
+    } else {
+        b.push_str(r#""2":{"class_type":"CLIPLoader","inputs":{"clip_name":"qwen_3_8b_fp8mixed.safetensors","type":"flux2","device":"default"}},"#)
+        b.push_str("\"4\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"clip\":[\"2\",0],\"text\":${jstr(prompt_text)}}},")
+        b.push_str(r#""5":{"class_type":"CLIPTextEncode","inputs":{"clip":["2",0],"text":""}},"#)
+    }
+
+    let pos_node = "4"
+    let neg_node = "5"
+    for idx in 0..ref_images.len() {
+        let base = 20u64 + idx * 10u64
+        let n_load = "${base}"
+        let n_scale = "${base + 1u64}"
+        let n_enc = "${base + 2u64}"
+        let n_rpos = "${base + 3u64}"
+        let n_rneg = "${base + 4u64}"
+        b.push_str("\"${n_load}\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(ref_images[idx])}}},")
+        b.push_str("\"${n_scale}\":{\"class_type\":\"ImageScaleToTotalPixels\",\"inputs\":{\"image\":[\"${n_load}\",0],\"upscale_method\":\"lanczos\",\"megapixels\":0.75,\"resolution_steps\":16}},")
+        b.push_str("\"${n_enc}\":{\"class_type\":\"VAEEncode\",\"inputs\":{\"pixels\":[\"${n_scale}\",0],\"vae\":[\"3\",0]}},")
+        b.push_str("\"${n_rpos}\":{\"class_type\":\"ReferenceLatent\",\"inputs\":{\"conditioning\":[\"${pos_node}\",0],\"latent\":[\"${n_enc}\",0]}},")
+        b.push_str("\"${n_rneg}\":{\"class_type\":\"ReferenceLatent\",\"inputs\":{\"conditioning\":[\"${neg_node}\",0],\"latent\":[\"${n_enc}\",0]}},")
+        pos_node = move n_rpos
+        neg_node = move n_rneg
+    }
+
+    b.push_str("\"60\":{\"class_type\":\"EmptyFlux2LatentImage\",\"inputs\":{\"width\":${width},\"height\":${height},\"batch_size\":1}},")
+    b.push_str(r#""61":{"class_type":"KSamplerSelect","inputs":{"sampler_name":"euler"}},"#)
+    b.push_str("\"62\":{\"class_type\":\"Flux2Scheduler\",\"inputs\":{\"steps\":${steps},\"width\":${width},\"height\":${height}}},")
+    b.push_str(r#""62_cfg":{"class_type":"CFGOverride","inputs":{"model":["1",0],"cfg":1.0,"start_percent":0.62,"end_percent":1.0}},"#)
+    b.push_str("\"63\":{\"class_type\":\"CFGGuider\",\"inputs\":{\"model\":[\"62_cfg\",0],\"positive\":[\"${pos_node}\",0],\"negative\":[\"${neg_node}\",0],\"cfg\":${cfg}}},")
+    b.push_str("\"64\":{\"class_type\":\"RandomNoise\",\"inputs\":{\"noise_seed\":${seed}}},")
+    b.push_str(r#""65":{"class_type":"SamplerCustomAdvanced","inputs":{"noise":["64",0],"guider":["63",0],"sampler":["61",0],"sigmas":["62",0],"latent_image":["60",0]}},"#)
+    b.push_str(r#""66":{"class_type":"VAEDecode","inputs":{"samples":["65",0],"vae":["3",0]}},"#)
+    b.push_str("\"67\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"66\",0],\"filename_prefix\":${jstr(filename_prefix)}}}")
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+/// Build optimized 2D Txt2Img / Img2Img workflow JSON (Z-Image-Turbo / FLUX.2 / Checkpoint + LoRAs).
+pub fn build_2d_workflow_json(params: Gen2DParams, uploaded_init: Option<str>, actual_seed: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{")
+    let model_node = "13"
+    let model_slot = "0"
+    let clip_node = "10"
+    let clip_slot = "0"
+    let vae_node = "16"
+    let vae_slot = "0"
+
+    if params.backend == "checkpoint" {
+        b.push_str("\"13\":{\"class_type\":\"CheckpointLoaderSimple\",\"inputs\":{\"ckpt_name\":${jstr(params.checkpoint_name)}}},")
+        clip_node = "13"; clip_slot = "1"
+        if !params.vae_name.is_empty() && params.vae_name != "Baked VAE" {
+            b.push_str("\"16\":{\"class_type\":\"VAELoader\",\"inputs\":{\"vae_name\":${jstr(params.vae_name)}}},")
+        } else {
+            vae_node = "13"; vae_slot = "2"
+        }
+    } else {
+        b.push_str("\"10\":{\"class_type\":\"CLIPLoader\",\"inputs\":{\"clip_name\":${jstr(params.clip_name)},\"type\":${jstr(params.clip_type)},\"device\":\"default\"}},")
+        b.push_str("\"13\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":${jstr(params.unet_name)},\"weight_dtype\":\"default\"}},")
+        b.push_str("\"16\":{\"class_type\":\"VAELoader\",\"inputs\":{\"vae_name\":${jstr(params.vae_name)}}},")
+    }
+
+    let lidx: u64 = 0u64
+    for i in 0..params.loras.len() {
+        if !params.loras[i].enabled { continue }
+        let nid = "${100u64 + lidx}"
+        lidx = lidx + 1u64
+        if std.f64.abs(params.loras[i].strength_clip) <= 1.0e-4 {
+            b.push_str("\"${nid}\":{\"class_type\":\"LoraLoaderModelOnly\",\"inputs\":{\"model\":[\"${model_node}\",${model_slot}],\"lora_name\":${jstr(params.loras[i].name)},\"strength_model\":${params.loras[i].strength_model}}},")
+            model_node = move nid; model_slot = "0"
+        } else {
+            b.push_str("\"${nid}\":{\"class_type\":\"LoraLoader\",\"inputs\":{\"model\":[\"${model_node}\",${model_slot}],\"clip\":[\"${clip_node}\",${clip_slot}],\"lora_name\":${jstr(params.loras[i].name)},\"strength_model\":${params.loras[i].strength_model},\"strength_clip\":${params.loras[i].strength_clip}}},")
+            model_node = nid.clone(); model_slot = "0"
+            clip_node = move nid; clip_slot = "1"
+        }
+    }
+
+    if params.use_aura_shift {
+        b.push_str("\"14\":{\"class_type\":\"ModelSamplingAuraFlow\",\"inputs\":{\"model\":[\"${model_node}\",${model_slot}],\"shift\":${params.shift}}},")
+        model_node = "14"; model_slot = "0"
+    }
+
+    b.push_str("\"11\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":${jstr(params.prompt)},\"clip\":[\"${clip_node}\",${clip_slot}]}},")
+    if params.cfg <= 1.01 && params.negative_prompt.trim().is_empty() {
+        b.push_str(r#""12":{"class_type":"ConditioningZeroOut","inputs":{"conditioning":["11",0]}},"#)
+    } else {
+        b.push_str("\"12\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":${jstr(params.negative_prompt)},\"clip\":[\"${clip_node}\",${clip_slot}]}},")
+    }
+
+    let latent_node = "19"
+    if uploaded_init is .Some(img_name) {
+        b.push_str("\"20\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(img_name)}}},")
+        b.push_str("\"21\":{\"class_type\":\"VAEEncode\",\"inputs\":{\"pixels\":[\"20\",0],\"vae\":[\"${vae_node}\",${vae_slot}]}},")
+        latent_node = "21"
+    } else {
+        let cls = if params.backend == "checkpoint" { "EmptyLatentImage" } else { "EmptySD3LatentImage" }
+        let w = (std.num.clamp(params.width, 256u64, 2048u64) / 16u64) * 16u64
+        let h = (std.num.clamp(params.height, 256u64, 2048u64) / 16u64) * 16u64
+        let bs = std.num.clamp(params.batch_size, 1u64, 8u64)
+        b.push_str("\"19\":{\"class_type\":${jstr(cls)},\"inputs\":{\"width\":${w},\"height\":${h},\"batch_size\":${bs}}},")
+    }
+
+    let steps = std.num.clamp(params.steps, 1u64, 150u64)
+    let denoise = std.f64.clamp(params.denoise, 0.01, 1.0)
+    let prefix = if params.filename_prefix.trim().is_empty() { "studio/blood" } else { params.filename_prefix.trim() }
+
+    b.push_str("\"15\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"${model_node}\",${model_slot}],\"positive\":[\"11\",0],\"negative\":[\"12\",0],\"latent_image\":[\"${latent_node}\",0],\"seed\":${actual_seed},\"steps\":${steps},\"cfg\":${params.cfg},\"sampler_name\":${jstr(params.sampler_name)},\"scheduler\":${jstr(params.scheduler)},\"denoise\":${denoise}}},")
+    b.push_str("\"17\":{\"class_type\":\"VAEDecode\",\"inputs\":{\"samples\":[\"15\",0],\"vae\":[\"${vae_node}\",${vae_slot}]}},")
+    b.push_str("\"18\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"17\",0],\"filename_prefix\":${jstr(prefix)}}}")
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+pub struct Build3DParams {
+    pub mode: str                      // "text23d" | "img23d" | "multiview"
+    pub prompt: str = ""
+    pub image_filename: str = ""
+    pub front_view: Option<str> = .None
+    pub left_view: Option<str> = .None
+    pub back_view: Option<str> = .None
+    pub right_view: Option<str> = .None
+    pub multiview_fov: f64 = 20.0
+    pub engine: str = "pixal3d"
+    pub precision: str = "auto"
+    pub quality: str = "studio_aaa"
+    pub target_tris: Option<u64> = .None
+    pub texture_size: Option<u64> = .None
+    pub texturer: Option<str> = .None
+    pub refine_geometry: Option<bool> = .None
+    pub ultratex_extra_views: bool = true
+    pub ultratex_front_ref: Option<str> = .None
+    pub ultratex_hd_face: bool = false
+    pub ultratex_head_crop: Option<str> = .None
+    pub ultratex_face_mask: Option<str> = .None
+    pub ultratex_head_target_y: f64 = 0.28
+    pub ultratex_head_distance: f64 = 0.80
+    pub seed: u64 = 42u64
+    pub filename_prefix: str = "3d/blood_asset"
+    pub remove_bg: bool = true
+}
+
+/// Build complete 3D Generation ComfyUI Graph JSON (Pixal3D / Pixal3D Multi-View / TRELLIS.2
+/// + Optional Direct3D-v3 1.1 + Solid Remesh + Decimate + Blood-ROCm UV Unwrap + UltraTexFastPBR 4K).
+pub fn build_3d_workflow_json(p: Build3DParams) -> str {
+    let preset = quality_preset_by_id(p.quality)
+    let target_tris = std.num.clamp(p.target_tris ?? preset.target_tris, 1000u64, 1000000u64)
+    let tex_size = std.num.clamp(p.texture_size ?? preset.texture_size, 512u64, 4096u64)
+    let tex_engine = p.texturer ?? preset.texturer
+    let do_d3d = p.refine_geometry ?? preset.refine_geometry
+    let is_mv = p.mode == "multiview"
+    let engine_key = if is_mv { "pixal3d_multiview" } else if p.engine == "trellis2" { "trellis2" } else { "pixal3d" }
+    let prec_key = if p.precision == "bf16" {
+        "bf16"
+    } else if p.precision == "int8_convrot" {
+        "int8_convrot"
+    } else {
+        preset.prefer_precision
+    }
+    let unet_file = if engine_key == "pixal3d_multiview" {
+        "pixal3d_multiview_${prec_key}.safetensors"
+    } else if engine_key == "trellis2" {
+        "trellis_2_${prec_key}.safetensors"
+    } else {
+        "pixal3d_${prec_key}.safetensors"
+    }
+
+    let b = std.bytes.Bytes.with_capacity(12288u64)
+    b.push_str("{")
+
+    let front_img_node = "20"
+    let front_mask_node = "22"
+    let has_left = false
+    let has_back = false
+    let has_right = false
+
+    if is_mv {
+        b.push_str(r#""21":{"class_type":"LoadBackgroundRemovalModel","inputs":{"bg_removal_name":"birefnet.safetensors"}},"#)
+        b.push_str(r#""30":{"class_type":"CLIPVisionLoader","inputs":{"clip_name":"dino_v3_L_naf_fp32.safetensors"}},"#)
+
+        let mv_in = std.bytes.Bytes.new()
+        mv_in.push_str("\"clip_vision_model\":[\"30\",0],\"fov\":${p.multiview_fov}")
+
+        let views_arr: [(str, Option<str>, u64); 4] = [
+            ("front", p.front_view.clone(), 200u64),
+            ("left", p.left_view.clone(), 210u64),
+            ("back", p.back_view.clone(), 220u64),
+            ("right", p.right_view.clone(), 230u64),
+        ]
+        for vi in 0..4u64 {
+            let vname = views_arr[vi].0
+            let base = views_arr[vi].2
+            if views_arr[vi].1 is .Some(fname) {
+                let lid = "${base}"
+                let rid = "${base + 1u64}"
+                let cid = "${base + 2u64}"
+                b.push_str("\"${lid}\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(fname)}}},")
+                let mref = if p.remove_bg {
+                    b.push_str("\"${rid}\":{\"class_type\":\"RemoveBackground\",\"inputs\":{\"bg_removal_model\":[\"21\",0],\"image\":[\"${lid}\",0],\"resolution\":1024}},")
+                    "[\"${rid}\",0]"
+                } else {
+                    "[\"${lid}\",1]"
+                }
+                b.push_str("\"${cid}\":{\"class_type\":\"ImageCropToMask\",\"inputs\":{\"images\":[\"${lid}\",0],\"masks\":${mref},\"width\":1024,\"height\":1024,\"pad_factor\":1.1,\"grow_mask\":0,\"background\":\"#000000\"}},")
+                mv_in.push_str(",\"${vname}\":[\"${cid}\",0]")
+                if vname == "front" {
+                    front_img_node = move lid
+                    front_mask_node = if p.remove_bg { move rid } else { "200" }
+                } else if vname == "left" {
+                    has_left = true
+                } else if vname == "back" {
+                    has_back = true
+                } else if vname == "right" {
+                    has_right = true
+                }
+            }
+        }
+        let mv_in_str = try { mv_in.to_str()? } catch { _ => "" }
+        b.push_str("\"31\":{\"class_type\":\"Pixal3DMultiViewConditioning\",\"inputs\":{${mv_in_str}}},")
+    } else {
+        let raw_img_ref = "[\"20\",0]"
+        let has_alpha_mask = true
+        if p.mode == "text23d" {
+            let full_p = "Single isolated 3D game asset of ${p.prompt}, centered full-body view showing the complete object with nothing cropped, clean neutral solid light gray studio background, soft even diffuse PBR studio lighting, sharp crisp materials, no text, no watermark"
+            b.push_str(r#""10":{"class_type":"CLIPLoader","inputs":{"clip_name":"qwen_3_4b_fp8_mixed.safetensors","type":"lumina2","device":"default"}},"#)
+            b.push_str("\"11\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":${jstr(full_p)},\"clip\":[\"10\",0]}},")
+            b.push_str(r#""12":{"class_type":"ConditioningZeroOut","inputs":{"conditioning":["11",0]}},"#)
+            b.push_str(r#""13":{"class_type":"UNETLoader","inputs":{"unet_name":"z_image_turbo_int8_convrot.safetensors","weight_dtype":"default"}},"#)
+            b.push_str(r#""14":{"class_type":"ModelSamplingAuraFlow","inputs":{"model":["13",0],"shift":3.0}},"#)
+            b.push_str(r#""19":{"class_type":"EmptySD3LatentImage","inputs":{"width":1024,"height":1024,"batch_size":1}},"#)
+            b.push_str("\"15\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"14\",0],\"positive\":[\"11\",0],\"negative\":[\"12\",0],\"latent_image\":[\"19\",0],\"seed\":${p.seed},\"steps\":8,\"cfg\":1.0,\"sampler_name\":\"res_multistep\",\"scheduler\":\"simple\",\"denoise\":1.0}},")
+            b.push_str(r#""16":{"class_type":"VAELoader","inputs":{"vae_name":"ae.safetensors"}},"#)
+            b.push_str(r#""17":{"class_type":"VAEDecode","inputs":{"samples":["15",0],"vae":["16",0]}},"#)
+            b.push_str("\"18\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"17\",0],\"filename_prefix\":${jstr("${p.filename_prefix}_concept")}}},")
+            raw_img_ref = "[\"17\",0]"
+            front_img_node = "17"
+            has_alpha_mask = false
+        } else {
+            b.push_str("\"20\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(p.image_filename)}}},")
+        }
+
+        let mask_ref = if p.remove_bg || !has_alpha_mask {
+            b.push_str(r#""21":{"class_type":"LoadBackgroundRemovalModel","inputs":{"bg_removal_name":"birefnet.safetensors"}},"#)
+            b.push_str("\"22\":{\"class_type\":\"RemoveBackground\",\"inputs\":{\"bg_removal_model\":[\"21\",0],\"image\":${raw_img_ref},\"resolution\":1024}},")
+            "[\"22\",0]"
+        } else {
+            "[\"20\",1]"
+        }
+        b.push_str("\"23\":{\"class_type\":\"ImageCropToMask\",\"inputs\":{\"images\":${raw_img_ref},\"masks\":${mask_ref},\"width\":1024,\"height\":1024,\"pad_factor\":1.1,\"grow_mask\":0,\"background\":\"#000000\"}},")
+        b.push_str("\"24\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"23\",0],\"filename_prefix\":${jstr("${p.filename_prefix}_cutout")}}},")
+        b.push_str(r#""30":{"class_type":"CLIPVisionLoader","inputs":{"clip_name":"dino_v3_L_naf_fp32.safetensors"}},"#)
+
+        if engine_key == "trellis2" {
+            b.push_str(r#""31":{"class_type":"Trellis2Conditioning","inputs":{"clip_vision_model":["30",0],"image":["23",0]}},"#)
+        } else {
+            b.push_str(r#""25":{"class_type":"LoadMoGeModel","inputs":{"model_name":"moge_2_vitl_normal_fp16.safetensors"}},"#)
+            b.push_str(r#""26":{"class_type":"MoGeInference","inputs":{"moge_model":["25",0],"image":["23",0],"resolution_level":9,"fov_x_degrees":0.0,"batch_size":4,"force_projection":true,"apply_mask":true,"refine_steps":3}},"#)
+            b.push_str(r#""27":{"class_type":"MoGeGeometryToFOV","inputs":{"moge_geometry":["26",0],"axis":"horizontal","unit":"degrees"}},"#)
+            b.push_str(r#""31":{"class_type":"Pixal3DConditioning","inputs":{"clip_vision_model":["30",0],"image":["23",0],"camera_angle_x":["27",0]}},"#)
+        }
+    }
+
+    // Stage 3: 3D Diffusion Backbone (Structure -> Shape -> Upsample)
+    b.push_str("\"32\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":${jstr(unet_file)},\"weight_dtype\":\"default\"}},")
+    b.push_str(r#""33":{"class_type":"CFGOverride","inputs":{"model":["32",0],"cfg":1.0,"start_percent":0.667,"end_percent":1.0}},"#)
+    b.push_str(r#""34":{"class_type":"RescaleCFG","inputs":{"model":["33",0],"multiplier":0.7}},"#)
+    b.push_str(r#""35":{"class_type":"ModelSamplingSD3","inputs":{"model":["34",0],"shift":5.0}},"#)
+    b.push_str(r#""350":{"class_type":"EmptyTrellis2LatentStructure","inputs":{"batch_size":1}},"#)
+    b.push_str("\"36\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"35\",0],\"positive\":[\"31\",0],\"negative\":[\"31\",1],\"latent_image\":[\"350\",0],\"seed\":${p.seed + 1u64},\"steps\":${preset.structure_steps},\"cfg\":7.5,\"sampler_name\":\"euler\",\"scheduler\":\"normal\",\"denoise\":1.0}},")
+    b.push_str(r#""37":{"class_type":"VAELoader","inputs":{"vae_name":"trellis_2_shape_vae_bf16.safetensors"}},"#)
+    b.push_str(r#""38":{"class_type":"VaeDecodeStructureTrellis2","inputs":{"samples":["36",0],"vae":["37",0],"resolution":"32"}},"#)
+    b.push_str(r#""40":{"class_type":"CFGOverride","inputs":{"model":["32",0],"cfg":1.0,"start_percent":0.769,"end_percent":1.0}},"#)
+    b.push_str(r#""41":{"class_type":"RescaleCFG","inputs":{"model":["40",0],"multiplier":0.5}},"#)
+    b.push_str(r#""39":{"class_type":"Trellis2ShapeStage","inputs":{"positive":["31",0],"negative":["31",1],"voxel":["38",0]}},"#)
+    b.push_str("\"42\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"41\",0],\"positive\":[\"39\",0],\"negative\":[\"39\",1],\"latent_image\":[\"39\",2],\"seed\":${p.seed + 2u64},\"steps\":${preset.shape_steps},\"cfg\":7.5,\"sampler_name\":\"euler\",\"scheduler\":\"normal\",\"denoise\":1.0}},")
+
+    let skip_up = do_d3d && tex_engine == "ultratex" && preset.upsample_res <= 512u64
+    let raw_lat = if skip_up {
+        "[\"42\",0]"
+    } else {
+        b.push_str("\"43\":{\"class_type\":\"Trellis2UpsampleStage\",\"inputs\":{\"positive\":[\"39\",0],\"negative\":[\"39\",1],\"shape_latent\":[\"42\",0],\"vae\":[\"37\",0],\"target_resolution\":${preset.upsample_res}}},")
+        b.push_str("\"44\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"41\",0],\"positive\":[\"43\",0],\"negative\":[\"43\",1],\"latent_image\":[\"43\",2],\"seed\":${p.seed + 3u64},\"steps\":${preset.upsample_steps},\"cfg\":7.5,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0}},")
+        "[\"44\",0]"
+    }
+
+    let shape_lat = if tex_engine == "ultratex" {
+        b.push_str("\"44_free\":{\"class_type\":\"FreeVRAMLatent\",\"inputs\":{\"samples\":${raw_lat},\"label\":\"pre_shape_vae\"}},")
+        "[\"44_free\",0]"
+    } else {
+        move raw_lat
+    }
+    b.push_str("\"45\":{\"class_type\":\"VaeDecodeShapeTrellis\",\"inputs\":{\"samples\":${shape_lat},\"vae\":[\"37\",0]}},")
+
+    let shape_mesh_ref = "[\"45\",0]"
+    if tex_engine == "ultratex" && !do_d3d {
+        b.push_str(r#""45_free":{"class_type":"FreeVRAMMesh","inputs":{"mesh":["45",0],"label":"post_shape_vae"}},"#)
+        shape_mesh_ref = "[\"45_free\",0]"
+    } else if do_d3d {
+        b.push_str(r#""45_free":{"class_type":"FreeVRAMMesh","inputs":{"mesh":["45",0],"label":"pre_direct3d_v3"}},"#)
+        b.push_str(r#""70":{"class_type":"CLIPVisionLoader","inputs":{"clip_name":"dino_v3_vit_h_bf16.safetensors"}},"#)
+        let d3d_in = std.bytes.Bytes.new()
+        d3d_in.push_str("\"clip_vision\":[\"70\",0],\"resolution\":\"512\",\"mesh\":[\"45_free\",0],\"front_image\":[\"${front_img_node}\",0],\"front_mask\":[\"${front_mask_node}\",0]")
+        if has_left { d3d_in.push_str(r#","left_image":["210",0],"left_mask":["211",0]"#) }
+        if has_back { d3d_in.push_str(r#","back_image":["220",0],"back_mask":["221",0]"#) }
+        if has_right { d3d_in.push_str(r#","right_image":["230",0],"right_mask":["231",0]"#) }
+        let d3d_str = try { d3d_in.to_str()? } catch { _ => "" }
+        b.push_str("\"71\":{\"class_type\":\"Direct3DV3Conditioning\",\"inputs\":{${d3d_str}}},")
+        b.push_str(r#""72":{"class_type":"UNETLoader","inputs":{"unet_name":"direct3d_v3_1.1_512_bf16.safetensors","weight_dtype":"default"}},"#)
+        b.push_str(r#""72_cfg":{"class_type":"CFGOverride","inputs":{"model":["72",0],"cfg":1.0,"start_percent":0.65,"end_percent":1.0}},"#)
+        b.push_str("\"73\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"72_cfg\",0],\"positive\":[\"71\",0],\"negative\":[\"71\",1],\"latent_image\":[\"71\",2],\"seed\":${p.seed + 10u64},\"steps\":12,\"cfg\":4.0,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0}},")
+        b.push_str(r#""74_free":{"class_type":"FreeVRAMLatent","inputs":{"samples":["73",0],"label":"pre_d3d_1024"}},"#)
+        b.push_str(r#""74":{"class_type":"Direct3DV3UpsampleStage","inputs":{"positive":["71",0],"samples":["74_free",0],"resolution":"1024"}},"#)
+        b.push_str(r#""75":{"class_type":"UNETLoader","inputs":{"unet_name":"direct3d_v3_1.1_1024_bf16.safetensors","weight_dtype":"default"}},"#)
+        b.push_str(r#""75_cfg":{"class_type":"CFGOverride","inputs":{"model":["75",0],"cfg":1.0,"start_percent":0.60,"end_percent":1.0}},"#)
+        b.push_str("\"76\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"75_cfg\",0],\"positive\":[\"74\",0],\"negative\":[\"74\",1],\"latent_image\":[\"74\",2],\"seed\":${p.seed + 11u64},\"steps\":10,\"cfg\":4.0,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0}},")
+        b.push_str(r#""80":{"class_type":"Direct3DV3Decode","inputs":{"samples":["76",0]}},"#)
+        b.push_str(r#""80_free":{"class_type":"FreeVRAMMesh","inputs":{"mesh":["80",0],"label":"pre_ultratex"}},"#)
+        shape_mesh_ref = "[\"80_free\",0]"
+    }
+
+    // Stage 4: Remesh -> Decimate -> Smooth Normals -> Blood-Accelerated UV Unwrap
+    let high_poly_ref = if do_d3d {
+        shape_mesh_ref.clone()
+    } else {
+        b.push_str("\"50\":{\"class_type\":\"RemeshMesh\",\"inputs\":{\"mesh\":${shape_mesh_ref},\"resolution\":${preset.remesh_res},\"sign_mode\":\"solid\",\"sign_mode.fill\":20.0,\"sign_mode.qef\":false,\"band\":1.0,\"project_back\":0.0,\"fix_poles\":false,\"smooth_iters\":0,\"drop_small_components\":0.01,\"precluster_max_verts\":20000000}},")
+        "[\"50\",0]"
+    }
+
+    if do_d3d {
+        b.push_str("\"51\":{\"class_type\":\"FastQEMDecimateMesh\",\"inputs\":{\"mesh\":${high_poly_ref},\"target_face_count\":${target_tris},\"aggressiveness\":5}},")
+    } else {
+        b.push_str("\"51\":{\"class_type\":\"DecimateMesh\",\"inputs\":{\"mesh\":${high_poly_ref},\"target_face_count\":${target_tris},\"placement_mode\":\"midpoint\"}},")
+    }
+    b.push_str("\"52\":{\"class_type\":\"MeshSmoothNormals\",\"inputs\":{\"mesh\":[\"51\",0],\"crease_angle\":${preset.crease_angle}}},")
+    let unwrap_res = std.num.min(2048u64, tex_size)
+    b.push_str("\"53\":{\"class_type\":\"UnwrapMesh\",\"inputs\":{\"mesh\":[\"52\",0],\"segmenter\":\"pec\",\"resolution\":${unwrap_res},\"padding\":2,\"weld_distance\":0.0002}},")
+
+    // Stage 5: Texturing — Blood-ROCm UltraTexFastPBR (with 4-View Extra Refs + HD Face!) OR Voxel PBR
+    if tex_engine == "ultratex" {
+        let ut_ref_src = if p.ultratex_front_ref is .Some(fr) {
+            b.push_str("\"700\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(fr)}}},")
+            "[\"700\",0]"
+        } else {
+            "[\"${front_img_node}\",0]"
+        }
+
+        let ut_in = std.bytes.Bytes.new()
+        ut_in.push_str("\"mesh\":[\"53\",0],\"front_reference\":${ut_ref_src},\"view_res\":${preset.ultratex_view_res},\"texture_size\":${tex_size},\"albedo_steps\":${preset.ultratex_albedo_steps},\"mr_steps\":8,\"seed\":${p.seed + 20u64},\"use_distill\":${preset.ultratex_use_distill},\"hd_face\":${p.ultratex_hd_face},\"head_target_y\":${p.ultratex_head_target_y},\"head_distance\":${p.ultratex_head_distance},\"albedo_spark_keep\":25.0,\"mr_spark_keep\":20.0,\"lora_mode\":\"streaming\"")
+
+        if p.ultratex_hd_face {
+            if p.ultratex_head_crop is .Some(hc) {
+                if p.ultratex_face_mask is .Some(fm) {
+                    b.push_str("\"113\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(hc)}}},")
+                    b.push_str("\"120_img\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(fm)}}},")
+                    b.push_str(r#""120_mask":{"class_type":"ImageToMask","inputs":{"image":["120_img",0],"channel":"red"}},"#)
+                    ut_in.push_str(r#","head_reference":["113",0],"face_mask":["120_mask",0]"#)
+                }
+            }
+        }
+        if p.ultratex_extra_views && is_mv {
+            if has_right { ut_in.push_str(r#","right_reference":["230",0]"#) }
+            if has_back { ut_in.push_str(r#","back_reference":["220",0]"#) }
+            if has_left { ut_in.push_str(r#","left_reference":["210",0]"#) }
+        }
+        let ut_str = try { ut_in.to_str()? } catch { _ => "" }
+        b.push_str("\"90_fast\":{\"class_type\":\"UltraTexFastPBR\",\"inputs\":{${ut_str}}},")
+        b.push_str(r#""57":{"class_type":"ApplyTextureToMesh","inputs":{"mesh":["53",0],"base_color":["90_fast",0],"roughness":["90_fast",1],"metallic":["90_fast",2]}},"#)
+    } else {
+        // Voxel PBR fallback
+        b.push_str(r#""46":{"class_type":"Trellis2TextureStage","inputs":{"positive":["43",0],"negative":["43",1],"shape_latent":["44",0]}},"#)
+        b.push_str("\"47\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"32\",0],\"positive\":[\"46\",0],\"negative\":[\"46\",1],\"latent_image\":[\"46\",2],\"seed\":${p.seed + 4u64},\"steps\":${preset.texture_steps},\"cfg\":1.0,\"sampler_name\":\"euler\",\"scheduler\":\"normal\",\"denoise\":1.0}},")
+        b.push_str(r#""48":{"class_type":"VAELoader","inputs":{"vae_name":"trellis_2_texture_vae_bf16.safetensors"}},"#)
+        b.push_str(r#""49":{"class_type":"VaeDecodeTextureTrellis","inputs":{"samples":["47",0],"vae":["48",0],"shape_subdivides":["45",1]}},"#)
+        b.push_str("\"54\":{\"class_type\":\"BakeTextureFromVoxel\",\"inputs\":{\"mesh\":[\"53\",0],\"voxel_colors\":[\"49\",0],\"texture_size\":${tex_size},\"reference_mesh\":[\"45\",0]}},")
+        b.push_str(r#""57":{"class_type":"ApplyTextureToMesh","inputs":{"mesh":["53",0],"base_color":["54",0],"metallic":["54",1],"roughness":["54",2]}},"#)
+    }
+
+    b.push_str("\"58\":{\"class_type\":\"MeshSmoothNormals\",\"inputs\":{\"mesh\":[\"57\",0],\"crease_angle\":${preset.crease_angle}}},")
+    b.push_str("\"59\":{\"class_type\":\"SaveGLB\",\"inputs\":{\"mesh\":[\"58\",0],\"filename_prefix\":${jstr(p.filename_prefix)}}}")
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+/// Build Comfy Tatami source texture (Z-Image-Turbo + SeamlessTiling) workflow JSON.
+pub fn build_tatami_source_workflow_json(
+    prompt: str,
+    width: u64,
+    height: u64,
+    steps: u64,
+    seamless: bool,
+    seed: u64,
+    filename_prefix: str,
+) -> str {
+    let w = (std.num.clamp(width, 512u64, 2048u64) / 64u64) * 64u64
+    let h = (std.num.clamp(height, 512u64, 2048u64) / 64u64) * 64u64
+    let st = std.num.clamp(steps, 4u64, 24u64)
+    let full_p = "Seamless top-down orthographic flat PBR material texture of ${prompt}, uniform lighting, zero perspective distortion, crisp surface microdetail, game texture"
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{")
+    b.push_str(r#""10":{"class_type":"CLIPLoader","inputs":{"clip_name":"qwen_3_4b_fp8_mixed.safetensors","type":"lumina2","device":"default"}},"#)
+    b.push_str("\"11\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"clip\":[\"10\",0],\"text\":${jstr(full_p)}}},")
+    b.push_str(r#""12":{"class_type":"ConditioningZeroOut","inputs":{"conditioning":["11",0]}},"#)
+    b.push_str(r#""13":{"class_type":"UNETLoader","inputs":{"unet_name":"z_image_turbo_int8_convrot.safetensors","weight_dtype":"default"}},"#)
+    b.push_str(r#""14":{"class_type":"ModelSamplingAuraFlow","inputs":{"model":["13",0],"shift":3.0}},"#)
+    let mref = if seamless {
+        b.push_str(r#""14_tile":{"class_type":"SeamlessTiling","inputs":{"model":["14",0],"tile_x":true,"tile_y":true}},"#)
+        "[\"14_tile\",0]"
+    } else {
+        "[\"14\",0]"
+    }
+    b.push_str("\"15\":{\"class_type\":\"EmptySD3LatentImage\",\"inputs\":{\"width\":${w},\"height\":${h},\"batch_size\":1}},")
+    b.push_str("\"16\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":${mref},\"positive\":[\"11\",0],\"negative\":[\"12\",0],\"latent_image\":[\"15\",0],\"seed\":${seed},\"steps\":${st},\"cfg\":1.0,\"sampler_name\":\"res_multistep\",\"scheduler\":\"simple\",\"denoise\":1.0}},")
+    b.push_str(r#""17":{"class_type":"VAELoader","inputs":{"vae_name":"ae.safetensors"}},"#)
+    let vref = if seamless {
+        b.push_str(r#""17_tile":{"class_type":"SeamlessTilingVAE","inputs":{"vae":["17",0],"tile_x":true,"tile_y":true}},"#)
+        "[\"17_tile\",0]"
+    } else {
+        "[\"17\",0]"
+    }
+    b.push_str("\"18\":{\"class_type\":\"VAEDecode\",\"inputs\":{\"samples\":[\"16\",0],\"vae\":${vref}}},")
+    b.push_str("\"19\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"18\",0],\"filename_prefix\":${jstr("${filename_prefix}_source")}}}")
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+/// Build Comfy Tatami 5-Map Fast PBR Extraction workflow JSON (Blood-ROCm accelerated!).
+pub fn build_tatami_fast_pbr_workflow_json(image_filename: str, seamless: bool, filename_prefix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{")
+    b.push_str("\"1\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":${jstr(image_filename)}}},")
+    b.push_str(r#""2":{"class_type":"UNETLoader","inputs":{"unet_name":"qwen_image_edit_2509_int8_convrot.safetensors","weight_dtype":"default"}},"#)
+    b.push_str("\"3\":{\"class_type\":\"TatamiFastExtractPBR\",\"inputs\":{\"image\":[\"1\",0],\"model\":[\"2\",0],\"seamless\":${seamless},\"lora_strength\":1.0,\"lora_mode\":\"streaming\",\"use_triton_lora\":true}},")
+    b.push_str("\"10\":{\"class_type\":\"SaveImageAdvanced\",\"inputs\":{\"images\":[\"3\",0],\"filename_prefix\":${jstr("${filename_prefix}_basecolor")},\"format\":\"png\",\"format.bit_depth\":\"8-bit\",\"format.input_color_space\":\"sRGB\",\"format.channels\":\"auto\"}},")
+    b.push_str("\"11\":{\"class_type\":\"SaveImageAdvanced\",\"inputs\":{\"images\":[\"3\",1],\"filename_prefix\":${jstr("${filename_prefix}_normal")},\"format\":\"png\",\"format.bit_depth\":\"8-bit\",\"format.input_color_space\":\"sRGB\",\"format.channels\":\"auto\"}},")
+    b.push_str("\"12\":{\"class_type\":\"SaveImageAdvanced\",\"inputs\":{\"images\":[\"3\",2],\"filename_prefix\":${jstr("${filename_prefix}_height")},\"format\":\"png\",\"format.bit_depth\":\"16-bit\",\"format.input_color_space\":\"sRGB\",\"format.channels\":\"grayscale (1 channel)\"}},")
+    b.push_str("\"13\":{\"class_type\":\"SaveImageAdvanced\",\"inputs\":{\"images\":[\"3\",3],\"filename_prefix\":${jstr("${filename_prefix}_roughness")},\"format\":\"png\",\"format.bit_depth\":\"8-bit\",\"format.input_color_space\":\"sRGB\",\"format.channels\":\"grayscale (1 channel)\"}},")
+    b.push_str("\"14\":{\"class_type\":\"SaveImageAdvanced\",\"inputs\":{\"images\":[\"3\",4],\"filename_prefix\":${jstr("${filename_prefix}_ao")},\"format\":\"png\",\"format.bit_depth\":\"8-bit\",\"format.input_color_space\":\"sRGB\",\"format.channels\":\"grayscale (1 channel)\"}}")
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+test "workflow builders produce valid parseable json graphs" {
+    provide { std.sys.MemFs } {
+        let p2d = Gen2DParams { prompt: "stylized bee character", randomize_seed: false, seed: 42u64 }
+        let g2d = build_2d_workflow_json(p2d, .None, 42u64)
+        let v2d = std.json.decode<std.json.Value>(g2d)?
+        assert v2d.get_view("15").is_some()
+
+        let p3d = Build3DParams {
+            mode: "multiview",
+            front_view: .Some("f.png"),
+            left_view: .Some("l.png"),
+            back_view: .Some("b.png"),
+            right_view: .Some("r.png"),
+            quality: "studio_aaa",
+            ultratex_hd_face: true,
+            ultratex_head_crop: .Some("h.png"),
+            ultratex_face_mask: .Some("m.png"),
+        }
+        let g3d = build_3d_workflow_json(p3d)
+        let v3d = std.json.decode<std.json.Value>(g3d)?
+        assert v3d.get_view("31").is_some()
+        assert v3d.get_view("90_fast").is_some()
+        assert v3d.get_view("59").is_some()
+    }
+}

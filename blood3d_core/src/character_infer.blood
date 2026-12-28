@@ -1,0 +1,186 @@
+namespace blood3d_core
+
+// Single-Photo & Multi-Reference Visual Character Detail Inference Engine.
+// Calls local Qwen4-35B-A3B-Unbound Vision (http://127.0.0.1:8081/v1/chat/completions)
+// BEFORE stopping Qwen4 to free VRAM for ComfyUI, inferring full 360-degree anatomy:
+//  - species traits (ears, antennae, muzzle/snout, wings, tail/abdomen/stinger, fur/skin markings)
+//  - complete back & side outfit geometry (vest back, straps, pouches, wings mount, tail base)
+//  - footwear & lower-leg completion when the reference photo is cropped!
+// Produces consistent Stage-0A (Front), Stage-0B (Back), and Stage-0C (Left/Right Side)
+// prompts so even 1 single photo produces a true 4-view Pixal3D Multi-View + 4K UltraTex model!
+
+pub fn encode_base64_str(bytes: [u8]) -> str {
+    let n = std.enc.base64_encoded_len(bytes.len(), std.enc.Base64.Standard)
+    let buf = std.bytes.Bytes.zeroed(n)
+    let wrote = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut buf.slice_mut(0u64, n))
+    try { std.text.from_utf8_slice(buf.view_range(0u64, wrote))? } catch { _ => "" }
+}
+
+fn downscale_for_vlm_png(bytes: [u8]) -> Vec<u8> {
+    let im_res = try image.decode(bytes, image.Caps {})
+    let .Ok(im) = move im_res else { return bytes.to_vec() }
+    let max_side = std.num.max(im.w, im.h)
+    if max_side <= 768u32 {
+        return try { image.png_encode(im)? } catch { _ => bytes.to_vec() }
+    }
+    let scale = 768.0 / max_side.to_f64()
+    let nw = std.num.max(64u32, (im.w.to_f64() * scale).to_u32())
+    let nh = std.num.max(64u32, (im.h.to_f64() * scale).to_u32())
+    let resized_res = try image.resize(im, nw, nh)
+    let .Ok(rim) = move resized_res else { return bytes.to_vec() }
+    try { image.png_encode(rim)? } catch { _ => bytes.to_vec() }
+}
+
+fn json_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// Ask local Qwen4-VL (if online) to analyze 1 or more character reference images and infer
+/// complete front, back, and side 3D anatomy details (including un-cropping legs/boots/wings/tail).
+pub fn infer_character_details_vlm(
+    cfg: StudioConfig,
+    image_bytes_list: Vec<Vec<u8>>,
+    user_hint: str,
+) -> InferredCharacterSpec needs { http.Client } {
+    let fallback = InferredCharacterSpec {
+        inferred: false,
+        subject_summary: user_hint.clone(),
+        front_details: "",
+        back_details: "",
+        side_details: "",
+        has_tail: false,
+        has_wings: false,
+        has_ears_or_antennae: false,
+        footwear_note: "",
+    }
+    if image_bytes_list.is_empty() {
+        return move fallback
+    }
+
+    // Build OpenAI-compatible multimodal request with up to 4 downscaled reference images
+    let content_parts = std.bytes.Bytes.new()
+    content_parts.push_str("[")
+    let limit = std.num.min(image_bytes_list.len(), 4u64)
+    for i in 0..limit {
+        let small_png = downscale_for_vlm_png(image_bytes_list[i])
+        let b64 = encode_base64_str(small_png)
+        if i > 0u64 { content_parts.push_str(",") }
+        content_parts.push_str(r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,"#)
+        content_parts.push_str(b64)
+        content_parts.push_str(r#""}}"#)
+    }
+
+    let instruction = "You are a lead 3D character art director preparing a full-body 360-degree character turnaround from the provided reference image(s) and optional user style instruction. RULE 1 (STYLE INFERENCE & OVERRIDE): First carefully analyze the exact visual art style of the reference image (e.g., 2D cel-shaded anime illustration, warm hand-painted stylized furry art, realistic photography, painterly fantasy, chibi, etc.). If the user gives a style directive (for example 'hyper realistic anime', 'Pixar CGI', 'cel-shaded NPR', 'clay miniature', 'Arcane painterly'), set target_3d_style and material_finish to faithfully translate this exact character into the USER'S REQUESTED STYLE while preserving 100% of the character's identity, proportions, face, eyes, hair, colors, and outfit! If the user gives NO style override, set target_3d_style and material_finish to FAITHFULLY PRESERVE the reference image's own art style in 3D (e.g., for 2D cel-shaded anime art use clean hand-painted stylized anime 3D with graphic color blocks and crisp sculpted tufts — NEVER default to generic plastic vinyl toys or unwanted hyper-realistic micro-fur!). RULE 2 (ANATOMY & LIKENESS): Preserve exact eye design (almond/angled vs round, winged eyelashes, sclera-less solid dark glossy eyes vs visible sclera), nose/muzzle fur blending, exact head-to-body and bust/waist/thigh proportions, exact hair lock layering, garment folds, and sleek species anatomy (ears, antennae, wings, tail). Reply ONLY with a single compact JSON object with these exact keys (no markdown fences): {\"subject_summary\":\"1 concise sentence describing character identity, species, colors, and outfit\",\"inferred_art_style\":\"exact art style detected in the reference image\",\"target_3d_style\":\"exact target 3D rendering aesthetic honoring user style directive if given, else faithfully matching the reference image style\",\"material_finish\":\"exact surface/shading/hair/fur/fabric material look matching target_3d_style\",\"proportions_style\":\"exact silhouette and body/head/limb proportions from the reference\",\"style_negative\":\"comma-separated unwanted style artifacts to avoid for this target style\",\"front_details\":\"concise front A-pose 3D cues preserving exact eyes, muzzle, hair, species anatomy, outfit, and full footwear\",\"back_details\":\"concise straight BACK view A-pose 3D cues inferring back of hair, ears/antennae, wings, vest/sleeves, belt/pouches, tail, legs, and boots\",\"side_details\":\"concise orthographic SIDE PROFILE A-pose cues specifying profile depth, eye shape, bust/waist/hip silhouette, wing angle, tail curve, and boots\",\"has_tail\":true_or_false,\"has_wings\":true_or_false,\"has_ears_or_antennae\":true_or_false,\"footwear_note\":\"exact footwear description to complete if cropped\"}."
+    let full_prompt = if user_hint.trim().is_empty() {
+        instruction
+    } else {
+        "${instruction} User note: ${user_hint}"
+    }
+    content_parts.push_str(r#",{"type":"text","text":"#)
+    content_parts.push_str(json_escape(full_prompt))
+    content_parts.push_str("}]")
+    let content_json = try { content_parts.to_str()? } catch { _ => return move fallback }
+
+    // Auto-detect active vision model ID from /v1/models (fallback "qwen4-unbound")
+    let model_id = "qwen4-unbound"
+    let m_req = http.ClientRequest.get("${cfg.qwen_url}/v1/models")
+        .with_timeout(http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 3_000u64, total_ms: 5_000u64, idle_ms: 3_000u64 })
+    if (try http.Client.execute(m_req)) is .Ok(mr) {
+        if mr.status >= 200u16 && mr.status < 300u16 {
+            if (try std.json.decode_bytes<std.json.Value>(mr.body)) is .Ok(mv) {
+                if mv.get_view("data") is .Some(darr) {
+                    if darr.at_view(0u64) is .Some(d0) {
+                        if d0.get_view("id") is .Some(idv) {
+                            let s = idv.as_str() ?? ""
+                            if !s.is_empty() { model_id = s }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let req_body = "{\"model\":${json_escape(model_id)},\"temperature\":0.2,\"max_tokens\":1200,\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":${content_json}}]}"
+    let timeout = http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 90_000u64,
+        total_ms: 120_000u64,
+        idle_ms: 60_000u64,
+    }
+    let req = http.ClientRequest.post("${cfg.qwen_url}/v1/chat/completions")
+        .with_json_body(req_body)
+        .with_timeout(timeout)
+
+    let resp_res = try http.Client.execute(req)
+    let .Ok(resp) = move resp_res else { return move fallback }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return move fallback
+    }
+
+    let root = try { std.json.decode_bytes<std.json.Value>(resp.body)? } catch { _ => return move fallback }
+    let text_out = ""
+    if root.get_view("choices") is .Some(choices) {
+        if choices.at_view(0u64) is .Some(c0) {
+            if c0.get_view("message") is .Some(msg) {
+                if msg.get_view("content") is .Some(cv) {
+                    text_out = cv.as_str() ?? ""
+                }
+            }
+        }
+    }
+    if text_out.trim().is_empty() {
+        return move fallback
+    }
+
+    // Extract outermost {...} JSON block even if model emits brief thinking or code fences
+    let b: [u8] = text_out
+    let start_idx: u64 = b.len()
+    let end_idx: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 123u8 && start_idx == b.len() { // '{'
+            start_idx = i
+        }
+        if b[i] == 125u8 { // '}'
+            end_idx = i + 1u64
+        }
+    }
+    if start_idx >= end_idx || end_idx > b.len() {
+        return move fallback
+    }
+    let parsed = try {
+        std.json.decode_bytes<std.json.Value>(b[start_idx..end_idx])?
+    } catch {
+        _ => return move fallback
+    }
+
+    let summary = if parsed.get_view("subject_summary") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let art_st = if parsed.get_view("inferred_art_style") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let tgt_st = if parsed.get_view("target_3d_style") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let mat_fin = if parsed.get_view("material_finish") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let prop_st = if parsed.get_view("proportions_style") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let st_neg = if parsed.get_view("style_negative") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let front_d = if parsed.get_view("front_details") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let back_d = if parsed.get_view("back_details") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let side_d = if parsed.get_view("side_details") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let foot = if parsed.get_view("footwear_note") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let has_tail = if parsed.get_view("has_tail") is .Some(v) { v.as_bool() ?? false } else { false }
+    let has_wings = if parsed.get_view("has_wings") is .Some(v) { v.as_bool() ?? false } else { false }
+    let has_ears = if parsed.get_view("has_ears_or_antennae") is .Some(v) { v.as_bool() ?? false } else { false }
+
+    InferredCharacterSpec {
+        inferred: !summary.is_empty() || !back_d.is_empty(),
+        subject_summary: move summary,
+        inferred_art_style: move art_st,
+        target_3d_style: move tgt_st,
+        material_finish: move mat_fin,
+        proportions_style: move prop_st,
+        style_negative: move st_neg,
+        front_details: move front_d,
+        back_details: move back_d,
+        side_details: move side_d,
+        has_tail,
+        has_wings,
+        has_ears_or_antennae: has_ears,
+        footwear_note: move foot,
+    }
+}

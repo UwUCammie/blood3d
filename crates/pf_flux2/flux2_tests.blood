@@ -1,0 +1,44 @@
+namespace pf_flux2
+
+test "flux2 scheduler empirical mu and 4-step Klein schedule match ComfyUI Flux2Scheduler" {
+    let mu_1k: f64 = compute_empirical_mu(4096i32, 4i32)
+    assert mu_1k > 2.25 && mu_1k < 2.35 // ~2.29
+
+    let s4: Vec<f64> = flux2_sigmas(4i32, 1024i32, 1024i32)
+    assert s4.len() == 5u64
+    assert s4[0u64] == 1.0
+    assert s4[4u64] == 0.0
+    assert s4[1u64] > 0.9 && s4[1u64] < 1.0
+    assert s4[2u64] > 0.85 && s4[2u64] < s4[1u64]
+    assert s4[3u64] > 0.65 && s4[3u64] < s4[2u64]
+}
+
+test "flux2 4D pairwise RoPE encodes target (t=0, y, x, 0), refs (t=10k, y, x, 0) and txt (0,0,0,i)" {
+    let (ct, st) = build_flux2_rope_4d_txt(4i32)
+    assert ct.len() == 4u64 * 64u64
+    // txt pos=1: axes 0,1,2 are 0 -> cos=1, sin=0; axis 3 dim 0 -> cos(1.0) ~ 0.5403
+    let base1: u64 = 64u64
+    assert ct[base1] == 1.0f32 && st[base1] == 0.0f32
+    assert ct[base1 + 48u64] > 0.539f32 && ct[base1 + 48u64] < 0.541f32
+
+    let refs: Vec<(i32, i32)> = [(2i32, 2i32)]
+    let (ci, si) = build_flux2_rope_4d_img(2i32, 2i32, refs.view_of())
+    assert ci.len() == 8u64 * 64u64
+    // Ref token 0 at index 4 has axis0 = 10.0 -> cos(10.0) ~ -0.83907
+    let rbase: u64 = 4u64 * 64u64
+    assert ci[rbase] > -0.841f32 && ci[rbase] < -0.837f32
+    assert si[rbase + 16u64] == 0.0f32 // y=0
+}
+
+test "flux2 LoRA parser handles both ComfyUI and Diffusers Klein LoRA formats" {
+    assert parse_flux2_lora_target("transformer.single_transformer_blocks.10.attn.to_qkv_mlp_proj")
+        == .Some(Flux2LoraTarget { block_idx: 10i32, slot: .SglLinear1, row_offset: 0i32 })
+    assert parse_flux2_lora_target("transformer.single_transformer_blocks.10.attn.to_out")
+        == .Some(Flux2LoraTarget { block_idx: 10i32, slot: .SglLinear2, row_offset: 0i32 })
+    assert parse_flux2_lora_target("transformer.transformer_blocks.4.attn.to_k")
+        == .Some(Flux2LoraTarget { block_idx: 4i32, slot: .DblImgQkv, row_offset: 3072i32 })
+    assert parse_flux2_lora_target("transformer.transformer_blocks.4.ff_context.linear_in")
+        == .Some(Flux2LoraTarget { block_idx: 4i32, slot: .DblTxtMlp0, row_offset: 0i32 })
+    assert parse_flux2_lora_target("diffusion_model.double_blocks.2.img_attn.qkv")
+        == .Some(Flux2LoraTarget { block_idx: 2i32, slot: .DblImgQkv, row_offset: 0i32 })
+}

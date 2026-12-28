@@ -1,0 +1,43 @@
+name: Feature, Optimization, or Task
+description: Open and claim a task BEFORE writing any code (required for humans and AI agents).
+labels: ["enhancement", "needs-claim"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **STOP & CHECK FIRST:** Search open issues and PRs to verify no other human or AI agent is already working on this.
+        After opening this issue, post a `Claiming this issue` comment before starting work.
+        **100% Pure Blood Policy:** All host logic, pipelines, and tools must be written in Blood (`.blood`) with ZERO Python or wrapper shims.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Motivation
+      description: What problem does this solve or what capability/speedup does it add?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Planned Files / Crates (Collision Prevention)
+      description: List the exact `.blood` crates or GPU kernel files you expect to touch so other contributors/agents avoid overlapping edits.
+      placeholder: |
+        - crates/pf_cuda/profiles.blood
+        - crates/pf_flux2/lib.blood
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Plan (Speed, VRAM Headroom, Quality Parity)
+      description: How will you prove correctness, >= 3 GB VRAM headroom safety, and zero visual quality degradation?
+    validations:
+      required: true
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Contributor & Agent Checklist
+      options:
+        - label: I searched open issues/PRs and confirmed nobody else has claimed this work.
+          required: true
+        - label: My implementation will be 100% Pure Blood (no Python, no PyTorch, no host-language shims).
+          required: true

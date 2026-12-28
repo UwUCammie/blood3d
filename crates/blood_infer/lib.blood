@@ -1,0 +1,51 @@
+/// 100% Pure-Blood + AMD RDNA 3 (gfx1100 Wave32) ROCm GPU Inference Engine!
+/// Zero Python, zero PyTorch, zero ComfyUI runtime dependency.
+/// Drives Qwen3-8B FP8-mixed, Flux2 32-ch AutoencoderKL, FLUX.2-Klein 9B INT8 ConvRot-256,
+/// In-Place WMMA BF16 LoRA Bypass (UltraTex Albedo / Metallic-Roughness), and native 3D vision/geometry!
+namespace blood_infer
+
+@derive(Eq, Show)
+pub enum InferError {
+    Io(str),
+    Image(str),
+    Cuda(pf_cuda.CudaError),
+    Kernel(pf_kernels.KernelError),
+    Tokenizer(pf_qwen3.QwenTokenizerError),
+    Qwen3(pf_qwen3.Qwen3Error),
+    Vae(pf_vae_next.VaeNextError),
+    Flux2(pf_flux2.Flux2Error),
+    InvalidArg(str),
+}
+
+pub struct ModelPaths {
+    pub qwen_tokenizer_dir: str,
+    pub qwen3_8b_ckpt: str,
+    pub flux2_vae_ckpt: str,
+    pub flux2_9b_ckpt: str,
+    pub albedo_lora_ckpt: str,
+    pub mr_lora_ckpt: str,
+}
+
+priv fn resolve_models_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD3D_MODELS_DIR") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    if std.sys.Env.var("COMFYUI_DIR") is .Some(c) {
+        if !c.is_empty() { return "${c}/models" }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/Documents/coding/ComfyUI/models"
+}
+
+pub fn default_model_paths() -> ModelPaths needs { std.sys.Env } {
+    let md = resolve_models_dir()
+    let tok = std.sys.Env.var("BLOOD3D_QWEN_TOKENIZER_DIR") ?? "${md}/../comfy/text_encoders/qwen25_tokenizer"
+    ModelPaths {
+        qwen_tokenizer_dir: tok,
+        qwen3_8b_ckpt: "${md}/text_encoders/qwen_3_8b_fp8mixed.safetensors",
+        flux2_vae_ckpt: "${md}/vae/ultratex_flux2_vae_fp32.safetensors",
+        flux2_9b_ckpt: "${md}/diffusion_models/flux-2-klein-base-9b_int8_convrot.safetensors",
+        albedo_lora_ckpt: "${md}/loras/ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors",
+        mr_lora_ckpt: "${md}/loras/ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors",
+    }
+}

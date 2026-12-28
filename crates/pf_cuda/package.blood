@@ -1,0 +1,12 @@
+Package {
+    name: "pf_cuda"
+    version: "1.0.0"
+    ffi: Ffi {
+        symbols: ["pfc_*", "rocmk_*"]
+        linux: Link {
+            c_sources: ["rocm_runtime.c"]
+            c_flags: ["-O3", "-std=c11"]
+            libs: ["dl"]
+        }
+    }
+}

@@ -1,0 +1,106 @@
+/// Pure-Blood + AMD RDNA 3 (gfx1100 Wave32 HIP) 3D Vision Stack:
+///   - DINOv3-L/16 + NAF 2x Neighborhood-Attention Feature Upsampler (`dino_v3_L_naf_fp32.safetensors`)
+///   - BiRefNet Foreground Matting & Smart Studio Cutout (`birefnet.safetensors` + clean studio flood matte)
+/// ZERO Python, ZERO PyTorch!
+namespace blood_vision
+
+@derive(Eq, Show)
+pub enum VisionError {
+    Io(str),
+    Image(str),
+    Safetensors(pf_safetensors.SafetensorsError),
+    Cuda(pf_cuda.CudaError),
+    Kernel(pf_kernels.KernelError),
+    MissingWeight(str),
+    InvalidConfig(str),
+}
+
+priv fn bv_empty() -> pf_cuda.GpuSlice {
+    pf_cuda.GpuSlice { ptr: 0u64, bytes: 0u64 }
+}
+
+priv fn bv_upload_f32(dst: pf_cuda.GpuSlice, vals: [f32]) needs { pf_cuda.CudaApi } fails { VisionError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(std.f32.to_bits(vals[i])) }
+    try { pf_cuda.copy_h2d_bytes(dst, b.view_of())? } catch { e => fail .Cuda(move e) }
+}
+
+priv fn bv_load_bf16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { VisionError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen: u64 = pf_safetensors.tensor_byte_len(info)
+    let stream: u64 = pf_cuda.compute_stream()
+    if info.dtype == .BF16 {
+        let dst = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+        let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+        return dst
+    }
+    pf_cuda.arena_reset(mut tmp)
+    let raw = try { pf_cuda.arena_alloc(mut tmp, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let elems: u64 = if info.dtype == .F32 { blen / 4u64 } else { blen / 2u64 }
+    let dst = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    if info.dtype == .F32 {
+        try { pf_kernels.f32_to_bf16(raw, dst, elems, stream)? } catch { e => fail .Kernel(move e) }
+    } else {
+        try { pf_kernels.f16_to_bf16(raw, dst, elems, stream)? } catch { e => fail .Kernel(move e) }
+    }
+    dst
+}
+
+priv fn bv_load_f32(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    name: str,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { VisionError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let blen: u64 = pf_safetensors.tensor_byte_len(hdr.tensors[idx])
+    let dst = try { pf_cuda.arena_alloc(mut arena, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, dst, false)? } catch { e => fail .Safetensors(move e) }
+    dst
+}
+
+priv fn bv_load_conv_ohwi_bf16(
+    hdr: pf_safetensors.SafetensorsHeader,
+    mapped: pf_cuda.MmapFile,
+    mut arena: pf_cuda.VramArena,
+    mut tmp: pf_cuda.VramArena,
+    name: str,
+    cout: i32,
+    cin: i32,
+    k_area: i32,
+) -> pf_cuda.GpuSlice needs { pf_cuda.CudaApi } fails { VisionError } {
+    let .Some(idx) = hdr.index_by_name.lookup(name) else { fail .MissingWeight(name.clone()) }
+    let info: view pf_safetensors.TensorInfo = hdr.tensors[idx]
+    let blen: u64 = pf_safetensors.tensor_byte_len(info)
+    let elems = cout.to_u64() * cin.to_u64() * k_area.to_u64()
+    let stream = pf_cuda.compute_stream()
+    pf_cuda.arena_reset(mut tmp)
+    let raw = try { pf_cuda.arena_alloc(mut tmp, blen)? } catch { e => fail .Cuda(move e) }
+    let _ = try { pf_safetensors.stream_tensor_to_gpu(hdr, mapped, name, raw, false)? } catch { e => fail .Safetensors(move e) }
+    let oihw = if info.dtype == .BF16 {
+        raw
+    } else {
+        let cv = try { pf_cuda.arena_alloc(mut tmp, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+        if info.dtype == .F32 {
+            try { pf_kernels.f32_to_bf16(raw, cv, elems, stream)? } catch { e => fail .Kernel(move e) }
+        } else {
+            try { pf_kernels.f16_to_bf16(raw, cv, elems, stream)? } catch { e => fail .Kernel(move e) }
+        }
+        cv
+    }
+    let ohwi = try { pf_cuda.arena_alloc(mut arena, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    if k_area == 1i32 {
+        try { pf_cuda.copy_d2d_async(ohwi.ptr, oihw.ptr, elems * 2u64)? } catch { e => fail .Cuda(move e) }
+    } else {
+        try { pf_kernels.oihw_to_ohwi_gen(oihw, ohwi, cout, cin, k_area, stream)? } catch { e => fail .Kernel(move e) }
+    }
+    ohwi
+}

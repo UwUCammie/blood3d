@@ -1,0 +1,756 @@
+namespace blood3d_rocm
+
+// Pure Blood 64-bit Bitmask UV Atlas Packer
+// Replaces ComfyUI's slow non-Numba PyTorch fallback in comfy_extras/mesh3d/uv_unwrap/pack.py.
+// Uses 1-bit-per-texel u64 row bitsets (8x less RAM, 64 texels tested per bitwise AND instruction).
+
+@overflow(wrap)
+fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+struct PackedChart {
+    tw: u64
+    th: u64
+    words_norm: Vec<u64>
+    stride_norm: u64
+    words_rot: Vec<u64>
+    stride_rot: u64
+    perim: f64
+}
+
+@overflow(wrap)
+fn bitset_test_fits(
+    atlas: [u64],
+    atlas_stride: u64,
+    atlas_h: u64,
+    chart_words: [u64],
+    chart_stride: u64,
+    cw: u64,
+    ch: u64,
+    x: u64,
+    y: u64,
+) -> bool {
+    let wx0 = x >> 6u64
+    let shift = x & 63u64
+    let inv_shift = 64u64 - shift
+    for j in 0..ch {
+        let yy = y + j
+        if yy >= atlas_h {
+            continue
+        }
+        let a_row = yy * atlas_stride + wx0
+        let c_row = j * chart_stride
+        for kw in 0..chart_stride {
+            let w = chart_words[c_row + kw]
+            if w == 0u64 {
+                continue
+            }
+            let lo = w << shift
+            if (atlas[a_row + kw] & lo) != 0u64 {
+                return false
+            }
+            if shift != 0u64 {
+                let hi = w >> inv_shift
+                if hi != 0u64 && (atlas[a_row + kw + 1u64] & hi) != 0u64 {
+                    return false
+                }
+            }
+        }
+    }
+    let _ = cw
+    true
+}
+
+@overflow(wrap)
+fn bitset_stamp(
+    mut atlas: [u64],
+    atlas_stride: u64,
+    atlas_h: u64,
+    mut skyline: [i64],
+    chart_words: [u64],
+    chart_stride: u64,
+    cw: u64,
+    ch: u64,
+    x: u64,
+    y: u64,
+) {
+    let wx0 = x >> 6u64
+    let shift = x & 63u64
+    let inv_shift = 64u64 - shift
+    for j in 0..ch {
+        let yy = y + j
+        if yy >= atlas_h {
+            continue
+        }
+        let a_row = yy * atlas_stride + wx0
+        let c_row = j * chart_stride
+        for kw in 0..chart_stride {
+            let w = chart_words[c_row + kw]
+            if w == 0u64 {
+                continue
+            }
+            let lo = w << shift
+            atlas[a_row + kw] = atlas[a_row + kw] | lo
+            if shift != 0u64 {
+                let hi = w >> inv_shift
+                if hi != 0u64 {
+                    atlas[a_row + kw + 1u64] = atlas[a_row + kw + 1u64] | hi
+                }
+            }
+        }
+    }
+    // Update column skyline with top occupied row + 1
+    for i in 0..cw {
+        let xx = x + i
+        if xx >= skyline.len() {
+            break
+        }
+        let word_idx = i >> 6u64
+        let bit_mask = 1u64 << (i & 63u64)
+        // Scan from top of chart downward to find highest occupied bit in column i
+        let jj = ch
+        while jj > 0u64 {
+            jj = jj - 1u64
+            if (chart_words[jj * chart_stride + word_idx] & bit_mask) != 0u64 {
+                let top = (y + jj + 1u64).to_i64()
+                if top > skyline[xx] {
+                    skyline[xx] = top
+                }
+                break
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn pack_chart_bitmap_and_rot(
+    raw: [u8],
+    w: u64,
+    tw: u64,
+    th: u64,
+) -> (Vec<u64>, u64, Vec<u64>, u64) {
+    let stride_norm = (tw + 63u64) >> 6u64
+    let words_norm: Vec<u64> = Vec.with_capacity<u64>(th * stride_norm)
+    for _ in 0..(th * stride_norm) {
+        words_norm.push(0u64)
+    }
+    for py in 0..th {
+        let r_off = py * w
+        let w_off = py * stride_norm
+        for px in 0..tw {
+            if raw[r_off + px] != 0u8 {
+                let wi = px >> 6u64
+                words_norm[w_off + wi] = words_norm[w_off + wi] | (1u64 << (px & 63u64))
+            }
+        }
+    }
+    // 90-degree rotated bitmap: bm_rot[j, i] = bm[th - 1 - i, j], dims = (cw=th, ch=tw)
+    let stride_rot = (th + 63u64) >> 6u64
+    let words_rot: Vec<u64> = Vec.with_capacity<u64>(tw * stride_rot)
+    for _ in 0..(tw * stride_rot) {
+        words_rot.push(0u64)
+    }
+    for j in 0..tw {
+        let w_off = j * stride_rot
+        for i in 0..th {
+            let src_y = th - 1u64 - i
+            if raw[src_y * w + j] != 0u8 {
+                let wi = i >> 6u64
+                words_rot[w_off + wi] = words_rot[w_off + wi] | (1u64 << (i & 63u64))
+            }
+        }
+    }
+    (move words_norm, stride_norm, move words_rot, stride_rot)
+}
+
+@overflow(wrap)
+fn build_single_chart(
+    uvs: [f64],
+    v0: u64,
+    v1: u64,
+    faces: [i64],
+    f0: u64,
+    f1: u64,
+    a3: f64,
+    auv: f64,
+    tpu: f64,
+    padding: u64,
+    mut out_theta: f64,
+    mut out_scale: f64,
+) -> (PackedChart, f64, f64) {
+    let half_pi = 1.5707963267948966
+    let best_area = 1.0e30
+    let best_t = 0.0
+    for k in 0..36u64 {
+        let th_ang = half_pi * k.to_f64() / 36.0
+        let co = std.f64.cos(th_ang)
+        let si = std.f64.sin(th_ang)
+        let xmin = 1.0e30
+        let xmax = -1.0e30
+        let ymin = 1.0e30
+        let ymax = -1.0e30
+        for i in v0..v1 {
+            let ux = uvs[i * 2u64]
+            let uy = uvs[i * 2u64 + 1u64]
+            let xr = ux * co - uy * si
+            let yr = ux * si + uy * co
+            if xr < xmin { xmin = xr }
+            if xr > xmax { xmax = xr }
+            if yr < ymin { ymin = yr }
+            if yr > ymax { ymax = yr }
+        }
+        let area = (xmax - xmin) * (ymax - ymin)
+        if area < best_area {
+            best_area = area
+            best_t = th_ang
+        }
+    }
+    out_theta = best_t
+    let co = std.f64.cos(best_t)
+    let si = std.f64.sin(best_t)
+    let nv = v1 - v0
+    let rot_u: Vec<f64> = Vec.with_capacity<f64>(nv)
+    let rot_v: Vec<f64> = Vec.with_capacity<f64>(nv)
+    let xmin = 1.0e30
+    let xmax = -1.0e30
+    let ymin = 1.0e30
+    let ymax = -1.0e30
+    for i in v0..v1 {
+        let ux = uvs[i * 2u64]
+        let uy = uvs[i * 2u64 + 1u64]
+        let xr = ux * co - uy * si
+        let yr = ux * si + uy * co
+        rot_u.push(xr)
+        rot_v.push(yr)
+        if xr < xmin { xmin = xr }
+        if xr > xmax { xmax = xr }
+        if yr < ymin { ymin = yr }
+        if yr > ymax { ymax = yr }
+    }
+    if nv == 0u64 {
+        xmin = 0.0
+        xmax = 0.0
+        ymin = 0.0
+        ymax = 0.0
+    }
+    let a3_c = std.f64.max(a3, 1.0e-12)
+    let auv_c = std.f64.max(auv, 1.0e-12)
+    let sc = std.f64.sqrt(a3_c / auv_c) * tpu
+    let nominal = std.f64.sqrt(a3_c) * tpu
+    let max_bbox = std.f64.max(8.0, 4.0 * nominal)
+    let bbox_max = std.f64.max(std.f64.max(xmax - xmin, ymax - ymin), 1.0e-12)
+    if sc * bbox_max > max_bbox {
+        sc = max_bbox / bbox_max
+    }
+    out_scale = sc
+
+    let wmax = 0.0
+    let hmax = 0.0
+    for i in 0..nv {
+        let nu = (rot_u[i] - xmin) * sc
+        let nv_coord = (rot_v[i] - ymin) * sc
+        rot_u[i] = nu
+        rot_v[i] = nv_coord
+        if nu > wmax { wmax = nu }
+        if nv_coord > hmax { hmax = nv_coord }
+    }
+    let bw = std.f64.ceil(wmax).to_u64() + padding + 1u64
+    let bh = std.f64.ceil(hmax).to_u64() + padding + 1u64
+    let raw: Vec<u8> = Vec.with_capacity<u8>(bw * bh)
+    for _ in 0..(bw * bh) {
+        raw.push(0u8)
+    }
+
+    // Rasterize triangles into chart bitmap
+    let eps = -1.0e-7
+    for fi in f0..f1 {
+        let i0 = faces[fi * 3u64].to_u64()
+        let i1 = faces[fi * 3u64 + 1u64].to_u64()
+        let i2 = faces[fi * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            continue
+        }
+        let x0 = rot_u[i0]
+        let y0 = rot_v[i0]
+        let x1 = rot_u[i1]
+        let y1 = rot_v[i1]
+        let x2 = rot_u[i2]
+        let y2 = rot_v[i2]
+        let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if std.f64.abs(denom) < 1.0e-20 {
+            continue
+        }
+        let inv_denom = 1.0 / denom
+        let xmin_f = std.f64.min(x0, std.f64.min(x1, x2))
+        let xmax_f = std.f64.max(x0, std.f64.max(x1, x2))
+        let ymin_f = std.f64.min(y0, std.f64.min(y1, y2))
+        let ymax_f = std.f64.max(y0, std.f64.max(y1, y2))
+        let xlo = std.num.max(std.f64.floor(xmin_f).to_i64(), 0i64).to_u64()
+        let xhi = std.num.min(std.f64.ceil(xmax_f).to_i64(), (bw - 1u64).to_i64())
+        let ylo = std.num.max(std.f64.floor(ymin_f).to_i64(), 0i64).to_u64()
+        let yhi = std.num.min(std.f64.ceil(ymax_f).to_i64(), (bh - 1u64).to_i64())
+        if xhi < xlo.to_i64() || yhi < ylo.to_i64() {
+            continue
+        }
+        let xhi_u = xhi.to_u64()
+        let yhi_u = yhi.to_u64()
+        for py in ylo..=yhi_u {
+            let yc = py.to_f64() + 0.5
+            let r_off = py * bw
+            for px in xlo..=xhi_u {
+                let xc = px.to_f64() + 0.5
+                let aa = ((y1 - y2) * (xc - x2) + (x2 - x1) * (yc - y2)) * inv_denom
+                let bb = ((y2 - y0) * (xc - x2) + (x0 - x2) * (yc - y2)) * inv_denom
+                let cc = 1.0 - aa - bb
+                if aa >= eps && bb >= eps && cc >= eps {
+                    raw[r_off + px] = 1u8
+                }
+            }
+        }
+    }
+
+    // Manhattan dilation by `padding` steps
+    if padding > 0u64 && f1 > f0 {
+        let tmp: Vec<u8> = Vec.with_capacity<u8>(bw * bh)
+        for _ in 0..(bw * bh) {
+            tmp.push(0u8)
+        }
+        for _ in 0..padding {
+            for j in 0..(bw * bh) {
+                tmp[j] = raw[j]
+            }
+            for py in 0..bh {
+                let r = py * bw
+                for px in 0..bw {
+                    if tmp[r + px] != 0u8 {
+                        continue
+                    }
+                    let hit = (py > 0u64 && tmp[r - bw + px] != 0u8)
+                        || (py + 1u64 < bh && tmp[r + bw + px] != 0u8)
+                        || (px > 0u64 && tmp[r + px - 1u64] != 0u8)
+                        || (px + 1u64 < bw && tmp[r + px + 1u64] != 0u8)
+                    if hit {
+                        raw[r + px] = 1u8
+                    }
+                }
+            }
+        }
+    }
+
+    // Trimmed dims
+    let rmax: i64 = -1i64
+    let cmax: i64 = -1i64
+    for py in 0..bh {
+        let r = py * bw
+        for px in 0..bw {
+            if raw[r + px] != 0u8 {
+                if py.to_i64() > rmax { rmax = py.to_i64() }
+                if px.to_i64() > cmax { cmax = px.to_i64() }
+            }
+        }
+    }
+    let tw: u64 = 1u64
+    let th: u64 = 1u64
+    if rmax >= 0i64 && cmax >= 0i64 {
+        tw = (cmax + 1i64).to_u64()
+        th = (rmax + 1i64).to_u64()
+    } else {
+        for j in 0..(bw * bh) {
+            raw[j] = 0u8
+        }
+    }
+
+    // Unique-edge perimeter
+    let fc = f1 - f0
+    let perim = 0.0
+    if fc > 0u64 && nv > 0u64 {
+        let keys: Vec<u64> = Vec.with_capacity<u64>(fc * 3u64)
+        for fi in f0..f1 {
+            let e0 = faces[fi * 3u64].to_u64()
+            let e1 = faces[fi * 3u64 + 1u64].to_u64()
+            let e2 = faces[fi * 3u64 + 2u64].to_u64()
+            let k0 = if e0 < e1 { e0 * nv + e1 } else { e1 * nv + e0 }
+            let k1 = if e1 < e2 { e1 * nv + e2 } else { e2 * nv + e1 }
+            let k2 = if e2 < e0 { e2 * nv + e0 } else { e0 * nv + e2 }
+            keys.push(k0)
+            keys.push(k1)
+            keys.push(k2)
+        }
+        keys.sort()
+        for i in 0..keys.len() {
+            if i > 0u64 && keys[i] == keys[i - 1u64] {
+                continue
+            }
+            let a = keys[i] / nv
+            let b = keys[i] % nv
+            if a < nv && b < nv {
+                let dx = rot_u[a] - rot_u[b]
+                let dy = rot_v[a] - rot_v[b]
+                perim = perim + std.f64.sqrt(dx * dx + dy * dy)
+            }
+        }
+    }
+
+    let (words_norm, stride_norm, words_rot, stride_rot) = pack_chart_bitmap_and_rot(raw, bw, tw, th)
+    let chart = PackedChart {
+        tw,
+        th,
+        words_norm: move words_norm,
+        stride_norm,
+        words_rot: move words_rot,
+        stride_rot,
+        perim,
+    }
+    (move chart, out_theta, out_scale)
+}
+
+@overflow(wrap)
+pub fn uv_pack_charts(
+    uvs: [f64],
+    uv_offsets: [i64],
+    faces: [i64],
+    face_offsets: [i64],
+    a3: [f64],
+    auv: [f64],
+    n_charts: u64,
+    tpu: f64,
+    padding: u64,
+    attempts: u64,
+    rng_seed: u64,
+    mut out_x: [i64],
+    mut out_y: [i64],
+    mut out_sw: [i64],
+    mut out_theta: [f64],
+    mut out_scale: [f64],
+    mut out_chart_h: [i64],
+    mut out_atlas_w: i64,
+    mut out_atlas_h: i64,
+) -> i32 {
+    if n_charts == 0u64 {
+        out_atlas_w = 1i64
+        out_atlas_h = 1i64
+        return 0
+    }
+
+    // Pass 1 & 2: rotate, scale, rasterize, dilate, bit-pack all charts
+    let charts: Vec<PackedChart> = Vec.with_capacity<PackedChart>(n_charts)
+    let max_b: u64 = 1u64
+    let sum_area: u64 = 0u64
+    for c in 0..n_charts {
+        let v0 = uv_offsets[c].to_u64()
+        let v1 = uv_offsets[c + 1u64].to_u64()
+        let f0 = face_offsets[c].to_u64()
+        let f1 = face_offsets[c + 1u64].to_u64()
+        let th_v = 0.0
+        let sc_v = 1.0
+        let (ch, final_th, final_sc) = build_single_chart(
+            uvs, v0, v1, faces, f0, f1, a3[c], auv[c], tpu, padding, mut th_v, mut sc_v
+        )
+        out_theta[c] = final_th
+        out_scale[c] = final_sc
+        out_chart_h[c] = ch.th.to_i64()
+        if ch.tw > max_b { max_b = ch.tw }
+        if ch.th > max_b { max_b = ch.th }
+        sum_area = sum_area + ch.tw * ch.th
+        charts.push(move ch)
+    }
+
+    // Sort indices by descending perimeter (stable)
+    let order: Vec<u64> = Vec.with_capacity<u64>(n_charts)
+    for c in 0..n_charts {
+        order.push(c)
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        let pa = charts[a].perim
+        let pb = charts[b].perim
+        if pb < pa {
+            std.Ordering.Less
+        } else if pb > pa {
+            std.Ordering.Greater
+        } else if a < b {
+            std.Ordering.Less
+        } else if a > b {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+
+    let margin = max_b + 8u64
+    let side_guess = std.f64.sqrt(sum_area.to_f64()).to_u64() * 2u64 + 16u64
+    let cap = side_guess + margin
+    let atlas_stride = ((cap + 63u64) >> 6u64) + 2u64
+    let atlas: Vec<u64> = Vec.with_capacity<u64>(cap * atlas_stride)
+    for _ in 0..(cap * atlas_stride) {
+        atlas.push(0u64)
+    }
+    let skyline: Vec<i64> = Vec.with_capacity<i64>(cap)
+    for _ in 0..cap {
+        skyline.push(0i64)
+    }
+
+    let cur_w: u64 = 0u64
+    let cur_h: u64 = 0u64
+    let rng: u64 = rng_seed ^ 0x517cc1b727220a95u64
+    let sweep_cap: u64 = 1024u64
+    let big: u64 = 1u64 << 62u64
+
+    for oi in 0..n_charts {
+        let ci = order[oi]
+        // Grow atlas if close to border
+        if cur_h + margin > cap || cur_w + margin > cap {
+            let new_cap = std.num.max(cap * 2u64, std.num.max(cur_w, cur_h) + margin + 64u64)
+            let new_stride = ((new_cap + 63u64) >> 6u64) + 2u64
+            let new_atlas: Vec<u64> = Vec.with_capacity<u64>(new_cap * new_stride)
+            for _ in 0..(new_cap * new_stride) {
+                new_atlas.push(0u64)
+            }
+            for row in 0..cap {
+                let src_off = row * atlas_stride
+                let dst_off = row * new_stride
+                for kw in 0..atlas_stride {
+                    new_atlas[dst_off + kw] = atlas[src_off + kw]
+                }
+            }
+            let new_sky: Vec<i64> = Vec.with_capacity<i64>(new_cap)
+            for i in 0..cap {
+                new_sky.push(skyline[i])
+            }
+            for _ in cap..new_cap {
+                new_sky.push(0i64)
+            }
+            atlas = move new_atlas
+            skyline = move new_sky
+            cap = new_cap
+            atlas_stride = new_stride
+        }
+
+        let w0 = charts[ci].tw
+        let h0 = charts[ci].th
+        let step = std.num.min(w0, h0) / 8u64
+        if step < 1u64 { step = 1u64 }
+        let cap_step = std.num.max(cur_w, cur_h) / sweep_cap
+        if cap_step > step { step = cap_step }
+
+        let best_score = big
+        let best_x: u64 = 0u64
+        let best_y: u64 = 0u64
+        let best_sw: u64 = 0u64
+
+        let nx = std.num.max(cur_w, 1u64) / step + 2u64
+        let ny = std.num.max(cur_h, 1u64) / step + 2u64
+
+        // Test both orientations: swap = 0 (normal) and swap = 1 (90 deg rotated)
+        for swap in 0..2u64 {
+            let cw = if swap == 0u64 { w0 } else { h0 }
+            let ch = if swap == 0u64 { h0 } else { w0 }
+            let c_stride = if swap == 0u64 { charts[ci].stride_norm } else { charts[ci].stride_rot }
+
+            // 1. Skyline-flush sweep
+            for kx in 0..nx {
+                let x = kx * step
+                if x > cur_w { break }
+                let x_end = std.num.min(x + cw, cap)
+                let y: u64 = 0u64
+                for xs in x..x_end {
+                    let sy = skyline[xs].to_u64()
+                    if sy > y { y = sy }
+                }
+                let nw = std.num.max(cur_w, x + cw)
+                let nh = std.num.max(cur_h, y + ch)
+                let ext = std.num.max(nw, nh)
+                let score = ext * ext + nw * nh
+                if score < best_score {
+                    let fits = if swap == 0u64 {
+                        bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_norm, c_stride, cw, ch, x, y)
+                    } else {
+                        bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_rot, c_stride, cw, ch, x, y)
+                    }
+                    if fits {
+                        best_score = score
+                        best_x = x
+                        best_y = y
+                        best_sw = swap
+                    }
+                }
+            }
+
+            // 2. y = 0 and y = cur_h sweeps
+            for kx in 0..nx {
+                let x = kx * step
+                if x > cur_w { break }
+                for pass in 0..2u64 {
+                    let y = if pass == 0u64 { 0u64 } else { cur_h }
+                    let nw = std.num.max(cur_w, x + cw)
+                    let nh = std.num.max(cur_h, y + ch)
+                    let ext = std.num.max(nw, nh)
+                    let score = ext * ext + nw * nh
+                    if score < best_score {
+                        let fits = if swap == 0u64 {
+                            bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_norm, c_stride, cw, ch, x, y)
+                        } else {
+                            bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_rot, c_stride, cw, ch, x, y)
+                        }
+                        if fits {
+                            best_score = score
+                            best_x = x
+                            best_y = y
+                            best_sw = swap
+                        }
+                    }
+                }
+            }
+
+            // 3. x = 0 and x = cur_w sweeps
+            for ky in 0..ny {
+                let y = ky * step
+                if y > cur_h { break }
+                for pass in 0..2u64 {
+                    let x = if pass == 0u64 { 0u64 } else { cur_w }
+                    let nw = std.num.max(cur_w, x + cw)
+                    let nh = std.num.max(cur_h, y + ch)
+                    let ext = std.num.max(nw, nh)
+                    let score = ext * ext + nw * nh
+                    if score < best_score {
+                        let fits = if swap == 0u64 {
+                            bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_norm, c_stride, cw, ch, x, y)
+                        } else {
+                            bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_rot, c_stride, cw, ch, x, y)
+                        }
+                        if fits {
+                            best_score = score
+                            best_x = x
+                            best_y = y
+                            best_sw = swap
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Random probes inside current bounding box
+        let x_range = if cur_w > 0u64 { cur_w + 1u64 } else { 1u64 }
+        let y_range = if cur_h > 0u64 { cur_h + 1u64 } else { 1u64 }
+        for r in 0..attempts {
+            let rx = splitmix64(mut rng) % x_range
+            let ry = splitmix64(mut rng) % y_range
+            let swap = r & 1u64
+            let cw = if swap == 0u64 { w0 } else { h0 }
+            let ch = if swap == 0u64 { h0 } else { w0 }
+            let nw = std.num.max(cur_w, rx + cw)
+            let nh = std.num.max(cur_h, ry + ch)
+            let ext = std.num.max(nw, nh)
+            let score = ext * ext + nw * nh
+            if score < best_score {
+                let fits = if swap == 0u64 {
+                    bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_norm, charts[ci].stride_norm, cw, ch, rx, ry)
+                } else {
+                    bitset_test_fits(atlas, atlas_stride, cap, charts[ci].words_rot, charts[ci].stride_rot, cw, ch, rx, ry)
+                }
+                if fits {
+                    best_score = score
+                    best_x = rx
+                    best_y = ry
+                    best_sw = swap
+                }
+            }
+        }
+
+        // Fallback if no candidate fit (place at right edge)
+        if best_score == big {
+            best_x = cur_w
+            best_y = 0u64
+            best_sw = 0u64
+        }
+
+        let fw = if best_sw == 0u64 { w0 } else { h0 }
+        let fh = if best_sw == 0u64 { h0 } else { w0 }
+        if best_sw == 0u64 {
+            bitset_stamp(
+                mut atlas.view_of_mut(), atlas_stride, cap, mut skyline.view_of_mut(),
+                charts[ci].words_norm, charts[ci].stride_norm, fw, fh, best_x, best_y
+            )
+        } else {
+            bitset_stamp(
+                mut atlas.view_of_mut(), atlas_stride, cap, mut skyline.view_of_mut(),
+                charts[ci].words_rot, charts[ci].stride_rot, fw, fh, best_x, best_y
+            )
+        }
+
+        out_x[ci] = best_x.to_i64()
+        out_y[ci] = best_y.to_i64()
+        out_sw[ci] = best_sw.to_i64()
+        if best_x + fw > cur_w { cur_w = best_x + fw }
+        if best_y + fh > cur_h { cur_h = best_y + fh }
+    }
+
+    out_atlas_w = cur_w.to_i64()
+    out_atlas_h = cur_h.to_i64()
+    0
+}
+
+@export("b3d_uv_pack_charts")
+pub fn b3d_uv_pack_charts(
+    uvs: [f64],
+    uv_offsets: [i64],
+    faces: [i64],
+    face_offsets: [i64],
+    a3: [f64],
+    auv: [f64],
+    n_charts: u64,
+    tpu: f64,
+    padding: u64,
+    attempts: u64,
+    rng_seed: u64,
+    mut out_x: [i64],
+    mut out_y: [i64],
+    mut out_sw: [i64],
+    mut out_theta: [f64],
+    mut out_scale: [f64],
+    mut out_chart_h: [i64],
+    mut out_atlas_w: i64,
+    mut out_atlas_h: i64,
+) -> i32 {
+    uv_pack_charts(
+        uvs, uv_offsets, faces, face_offsets, a3, auv, n_charts, tpu, padding, attempts, rng_seed,
+        mut out_x, mut out_y, mut out_sw, mut out_theta, mut out_scale, mut out_chart_h, mut out_atlas_w, mut out_atlas_h
+    )
+}
+
+test "bitset uv packer packs non-overlapping charts cleanly" {
+    // Two unit-square quad charts (2 triangles each)
+    let uvs: Vec<f64> = [
+        0.0, 0.0,  1.0, 0.0,  1.0, 1.0,  0.0, 1.0,
+        0.0, 0.0,  1.0, 0.0,  1.0, 1.0,  0.0, 1.0,
+    ]
+    let uv_off: Vec<i64> = [0i64, 4i64, 8i64]
+    let faces: Vec<i64> = [
+        0i64, 1i64, 2i64,  0i64, 2i64, 3i64,
+        0i64, 1i64, 2i64,  0i64, 2i64, 3i64,
+    ]
+    let f_off: Vec<i64> = [0i64, 2i64, 4i64]
+    let a3: Vec<f64> = [1.0, 1.0]
+    let auv: Vec<f64> = [1.0, 1.0]
+    let ox: Vec<i64> = [0i64, 0i64]
+    let oy: Vec<i64> = [0i64, 0i64]
+    let osw: Vec<i64> = [0i64, 0i64]
+    let oth: Vec<f64> = [0.0, 0.0]
+    let osc: Vec<f64> = [0.0, 0.0]
+    let och: Vec<i64> = [0i64, 0i64]
+    let aw: i64 = 0i64
+    let ah: i64 = 0i64
+    let rc = uv_pack_charts(
+        uvs, uv_off, faces, f_off, a3, auv, 2u64, 16.0, 2u64, 32u64, 42u64,
+        mut ox, mut oy, mut osw, mut oth, mut osc, mut och, mut aw, mut ah
+    )
+    assert rc == 0
+    assert aw >= 18i64
+    assert ah >= 18i64
+    // Charts must not sit at the exact same origin
+    assert ox[0] != ox[1] || oy[0] != oy[1]
+}

@@ -1,0 +1,456 @@
+namespace pf_cuda
+
+// Native AMD RDNA 3 (gfx1100 Wave32) ROCm HIP + hipBLAS Runtime & Kernel Service
+// Drop-in replacement for CUDA/cuBLASLt/cuDNN/PTX across all Pure-Blood model crates!
+
+pub shareable extern service CudaApi {
+    fn pfc_init(mut info_buf: [u8]) -> i32 = "pfc_init"
+    fn pfc_shutdown() = "pfc_shutdown"
+    fn pfc_cudnn_available() -> i32 = "pfc_cudnn_available"
+    fn pfc_set_autotune(enabled: i32) = "pfc_set_autotune"
+    fn pfc_compute_stream() -> u64 = "pfc_compute_stream"
+    fn pfc_copy_stream() -> u64 = "pfc_copy_stream"
+    fn pfc_alloc(bytes: u64) -> u64 = "pfc_alloc"
+    fn pfc_free(ptr: u64) = "pfc_free"
+    fn pfc_host_alloc_pinned(bytes: u64) -> u64 = "pfc_host_alloc_pinned"
+    fn pfc_host_free_pinned(ptr: u64) = "pfc_host_free_pinned"
+    fn pfc_memcpy_d2h_raw_async(host_dst: u64, dev_src: u64, bytes: u64) -> i32 = "pfc_memcpy_d2h_raw_async"
+    fn pfc_sync() -> i32 = "pfc_sync"
+    fn pfc_sync_copy() -> i32 = "pfc_sync_copy"
+    fn pfc_memset_zero(dev_ptr: u64, bytes: u64) -> i32 = "pfc_memset_zero"
+    fn pfc_memcpy_h2d_bytes(dev_dst: u64, host_src: [u8]) -> i32 = "pfc_memcpy_h2d_bytes"
+    fn pfc_memcpy_h2d_raw_async(dev_dst: u64, host_ptr: u64, bytes: u64, use_copy_stream: i32) -> i32 = "pfc_memcpy_h2d_raw_async"
+    fn pfc_memcpy_h2d_pinned(dev_dst: u64, host_src: u64, bytes: u64) -> i32 = "pfc_memcpy_h2d_pinned"
+    fn pfc_memcpy_d2h_bytes(mut host_dst: [u8], dev_src: u64) -> i32 = "pfc_memcpy_d2h_bytes"
+    fn pfc_memcpy_d2d_async(dev_dst: u64, dev_src: u64, bytes: u64) -> i32 = "pfc_memcpy_d2d_async"
+    fn pfc_fill_fp16(dev_ptr: u64, count: u64, val: f32) -> i32 = "pfc_fill_fp16"
+    fn pfc_fill_i8(dev_ptr: u64, count: u64, val: i32) -> i32 = "pfc_fill_i8"
+    fn pfc_fill_fp8_e4m3_val(dev_ptr: u64, count: u64, raw_byte: u32) -> i32 = "pfc_fill_fp8_e4m3_val"
+    fn pfc_fill_nvfp4_ones(dev_ptr: u64, elem_count: u64, scale_ptr: u64, scale_count: u64) -> i32 = "pfc_fill_nvfp4_ones"
+    fn pfc_read_fp16_first(dev_ptr: u64) -> f32 = "pfc_read_fp16_first"
+    fn pfc_read_i32_first(dev_ptr: u64) -> i32 = "pfc_read_i32_first"
+    fn pfc_read_f32_first(dev_ptr: u64) -> f32 = "pfc_read_f32_first"
+    fn pfc_read_bf16_first(dev_ptr: u64) -> f32 = "pfc_read_bf16_first"
+    fn pfc_fill_f32(dev_ptr: u64, count: u64, val: f32) -> i32 = "pfc_fill_f32"
+    fn pfc_vram_used_mb() -> f64 = "pfc_vram_used_mb"
+    fn pfc_vram_free_bytes() -> u64 = "pfc_vram_free_bytes"
+    fn pfc_vram_total_bytes() -> u64 = "pfc_vram_total_bytes"
+    fn pfc_lt_gemm(kind: i32, a: u64, b: u64, c: u64, m: i32, n: i32, k: i32, trans_b: i32, beta: f32) -> i32 = "pfc_lt_gemm"
+    fn pfc_lt_gemm_ab(kind: i32, a: u64, b: u64, c: u64, d: u64, m: i32, n: i32, k: i32, trans_b: i32, alpha: f32, beta: f32) -> i32 = "pfc_lt_gemm_ab"
+    fn pfc_lt_gemm_bf16_bias(a: u64, b: u64, bias: u64, res: u64, d: u64, m: i32, n: i32, k: i32, trans_b: i32, beta: f32) -> i32 = "pfc_lt_gemm_bf16_bias"
+    fn pfc_lt_gemm_fp8_scaled(a: u64, a_sc: u64, b: u64, b_sc: u64, c: u64, m: i32, n: i32, k: i32, beta: f32) -> i32 = "pfc_lt_gemm_fp8_scaled"
+    fn pfc_lt_gemm_fp8_bf16(a: u64, a_sc: u64, b: u64, b_sc: u64, d: u64, m: i32, n: i32, k: i32, beta: f32) -> i32 = "pfc_lt_gemm_fp8_bf16"
+    fn pfc_lt_gemm_mxfp8(a: u64, a_sc: u64, b: u64, b_sc: u64, bias: u64, res: u64, d: u64, m: i32, n: i32, k: i32) -> i32 = "pfc_lt_gemm_mxfp8"
+    fn pfc_lt_gemm_nvfp4(a: u64, a_sc: u64, b: u64, b_sc: u64, c: u64, m: i32, n: i32, k: i32) -> i32 = "pfc_lt_gemm_nvfp4"
+    fn pfc_lt_gemm_nvfp4_ex(a: u64, a_sc: u64, b: u64, b_sc: u64, bias: u64, res: u64, d: u64, m: i32, n: i32, k: i32, alpha: f32) -> i32 = "pfc_lt_gemm_nvfp4_ex"
+    fn pfc_lt_gemm_nvfp4_bf16(a: u64, a_sc: u64, b: u64, b_sc: u64, bias: u64, res: u64, d: u64, m: i32, n: i32, k: i32, alpha_dev: u64) -> i32 = "pfc_lt_gemm_nvfp4_bf16"
+    fn pfc_lt_gemm_nvfp4_bf16_host(a: u64, a_sc: u64, b: u64, b_sc: u64, bias: u64, res: u64, d: u64, m: i32, n: i32, k: i32, alpha: f32) -> i32 = "pfc_lt_gemm_nvfp4_bf16_host"
+    fn pfc_cudnn_conv3x3_nhwc_f16(x: u64, w: u64, bias: u64, res: u64, y: u64, b: i32, h: i32, wpx: i32, cin: i32, cout: i32, stride: i32, fast_f16: i32) -> i32 = "pfc_cudnn_conv3x3_nhwc_f16"
+    fn pfc_cudnn_conv2d_nhwc(x: u64, w: u64, bias: u64, res: u64, y: u64, b: i32, h: i32, wpx: i32, cin: i32, cout: i32, kh: i32, kw: i32, sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, groups: i32, is_bf16: i32, fast_f16: i32) -> i32 = "pfc_cudnn_conv2d_nhwc"
+    fn pfc_graph_begin() -> i32 = "pfc_graph_begin"
+    fn pfc_graph_end_instantiate() -> u64 = "pfc_graph_end_instantiate"
+    fn pfc_graph_launch(exec_handle: u64) -> i32 = "pfc_graph_launch"
+    fn pfc_graph_destroy(exec_handle: u64) = "pfc_graph_destroy"
+    fn pfc_mmap_open(path: [u8], mut out_size: u64) -> u64 = "pfc_mmap_open"
+    fn pfc_mmap_close(addr: u64, size: u64) = "pfc_mmap_close"
+    fn pfc_gpu_sm_arch() -> i32 = "pfc_gpu_sm_arch"
+    fn pfc_gpu_philox_max_grid() -> i32 = "pfc_gpu_philox_max_grid"
+    fn pfc_debug_flags() -> i32 = "pfc_debug_flags"
+    fn pfc_prof_mark(stage: i32) = "pfc_prof_mark"
+
+    // Native gfx1100 Wave32 HIP Inference Kernels
+    fn rocmk_f32_to_bf16(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_f32_to_bf16"
+    fn rocmk_bf16_to_f32(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_bf16_to_f32"
+    fn rocmk_f32_to_f16(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_f32_to_f16"
+    fn rocmk_bf16_to_f16(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_bf16_to_f16"
+    fn rocmk_f16_to_bf16(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_f16_to_bf16"
+    fn rocmk_fp8_to_bf16_scaled(s: u64, d: u64, n: u64, sc: f32, st: u64) -> i32 = "rocmk_fp8_to_bf16_scaled"
+    fn rocmk_embed_lookup_bf16(ids: u64, tbl: u64, out: u64, seq: i32, d: i32, is_fp8: i32, fp8_sc: f32, st: u64) -> i32 = "rocmk_embed_lookup_bf16"
+    fn rocmk_qwen_tap_pack_bf16(src: u64, dst: u64, seq: i32, d: i32, n_taps: i32, tap_idx: i32, il: i32, st: u64) -> i32 = "rocmk_qwen_tap_pack_bf16"
+    fn rocmk_add_bias_residual_bf16(y: u64, b: u64, r: u64, g: u64, rows: i32, d: i32, st: u64) -> i32 = "rocmk_add_bias_residual_bf16"
+    fn rocmk_add_bias_residual_f16(y: u64, b: u64, r: u64, rows: i64, d: i32, st: u64) -> i32 = "rocmk_add_bias_residual_f16"
+    fn rocmk_gated_res_inplace_bf16(x: u64, y: u64, g: u64, rows: i32, d: i32, st: u64) -> i32 = "rocmk_gated_res_inplace_bf16"
+    fn rocmk_silu_mul_bf16(g: u64, u: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_silu_mul_bf16"
+    fn rocmk_gelu_bf16(x: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_gelu_bf16"
+    fn rocmk_silu_or_add_bcast_bf16(a: u64, b: u64, d: u64, rows: i32, dim: i32, fl: i32, st: u64) -> i32 = "rocmk_silu_or_add_bcast_bf16"
+    fn rocmk_rmsnorm_bf16(x: u64, w: u64, ms: u64, msh: u64, o: u64, rows: i32, d: i32, eps: f32, st: u64) -> i32 = "rocmk_rmsnorm_bf16"
+    fn rocmk_adaln_bf16(x: u64, sc: u64, sh: u64, o: u64, rows: i32, d: i32, eps: f32, st: u64) -> i32 = "rocmk_adaln_bf16"
+    fn rocmk_groupnorm_silu_nhwc_f16(x: u64, g: u64, b: u64, o: u64, bt: i32, hw: i32, c: i32, gr: i32, eps: f32, silu: i32, st: u64) -> i32 = "rocmk_groupnorm_silu_nhwc_f16"
+    fn rocmk_groupnorm_silu_nhwc_bf16(x: u64, g: u64, b: u64, o: u64, bt: i32, hw: i32, c: i32, gr: i32, eps: f32, silu: i32, st: u64) -> i32 = "rocmk_groupnorm_silu_nhwc_bf16"
+    fn rocmk_quant_bf16_to_i8_rowwise(x: u64, q: u64, rs: u64, m: i32, k: i32, cr: i32, st: u64) -> i32 = "rocmk_quant_bf16_to_i8_rowwise"
+    fn rocmk_adaln_to_i8_rowwise(x: u64, sc: u64, sh: u64, q: u64, rs: u64, m: i32, d: i32, eps: f32, cr: i32, st: u64) -> i32 = "rocmk_adaln_to_i8_rowwise"
+    fn rocmk_swiglu_to_bf16(a: u64, ml: u64, o: u64, m: i32, da: i32, dm: i32, sr: i32, st: u64) -> i32 = "rocmk_swiglu_to_bf16"
+    fn rocmk_swiglu_to_i8_rowwise(a: u64, ml: u64, q: u64, rs: u64, m: i32, da: i32, dm: i32, sr: i32, cr: i32, st: u64) -> i32 = "rocmk_swiglu_to_i8_rowwise"
+    fn rocmk_dequant_i32_to_bf16(ac: u64, rs: u64, ws: u64, bi: u64, re: u64, gt: u64, o: u64, m: i32, n: i32, wv: i32, st: u64) -> i32 = "rocmk_dequant_i32_to_bf16"
+    fn rocmk_gemm_i8_dequant_bf16(ai: u64, bi: u64, rs: u64, ws: u64, bs: u64, re: u64, gt: u64, o: u64, m: i32, n: i32, k: i32, wv: i32, st: u64) -> i32 = "rocmk_gemm_i8_dequant_bf16"
+    fn rocmk_dequant_i8_weight_to_bf16(w: u64, s: u64, d: u64, n: i32, k: i32, st: u64) -> i32 = "rocmk_dequant_i8_weight_to_bf16"
+    fn rocmk_qk_rmsnorm_rope_bf16(q: u64, k: u64, qw: u64, kw: u64, c: u64, sn: u64, b: i32, s: i32, hq: i32, hkv: i32, d: i32, qs: i32, ks: i32, eps: f32, pw: i32, st: u64) -> i32 = "rocmk_qk_rmsnorm_rope_bf16"
+    fn rocmk_flash_sdpa_bf16_hd128(q: u64, k: u64, v: u64, o: u64, l: u64, b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, qs: i32, ks: i32, vs: i32, os: i32, fl: i32, vk: i32, sc: f32, st: u64) -> i32 = "rocmk_flash_sdpa_bf16_hd128"
+    fn rocmk_lse_merge_2way_bf16(oa: u64, ob: u64, la: u64, lb: u64, o: u64, m: i32, d: i32, st: u64) -> i32 = "rocmk_lse_merge_2way_bf16"
+    fn rocmk_lse_merge_nag_bf16(oii: u64, oip: u64, oin: u64, lii: u64, lip: u64, lin: u64, ob: u64, qo: u64, rs: u64, m: i32, d: i32, sc: f32, tu: f32, al: f32, cr: i32, st: u64) -> i32 = "rocmk_lse_merge_nag_bf16"
+    fn rocmk_oihw_to_ohwi_gen(s: u64, d: u64, co: i32, ci: i32, ka: i32, st: u64) -> i32 = "rocmk_oihw_to_ohwi_gen"
+    fn rocmk_im2col_3x3_s2_asym_strip_f16(x: u64, c: u64, h: i32, w: i32, ch: i32, o0: i32, oc: i32, st: u64) -> i32 = "rocmk_im2col_3x3_s2_asym_strip_f16"
+    fn rocmk_upsample2x_nhwc_f16(x: u64, o: u64, b: i32, h: i32, w: i32, c: i32, st: u64) -> i32 = "rocmk_upsample2x_nhwc_f16"
+    fn rocmk_softmax_rows_f16(x: u64, r: i32, c: i32, sc: f32, st: u64) -> i32 = "rocmk_softmax_rows_f16"
+    fn rocmk_softmax_rows_bf16(x: u64, r: i32, c: i32, sc: f32, st: u64) -> i32 = "rocmk_softmax_rows_bf16"
+    fn rocmk_rgb_u8_to_nhwc_f16(s: u64, d: u64, n: i64, sc: f32, of: f32, st: u64) -> i32 = "rocmk_rgb_u8_to_nhwc_f16"
+    fn rocmk_vae_nhwc_to_rgb_u8(s: u64, d: u64, n: i64, st: u64) -> i32 = "rocmk_vae_nhwc_to_rgb_u8"
+    fn rocmk_moments_split_norm_bf16(s: u64, d: u64, m: u64, sd: u64, np: i32, c: i32, dn: i32, st: u64) -> i32 = "rocmk_moments_split_norm_bf16"
+    fn rocmk_flux2_patchify_bn_bf16(s: u64, d: u64, m: u64, v: u64, sc: u64, sh: u64, b: i32, h: i32, w: i32, dc: i32, st: u64) -> i32 = "rocmk_flux2_patchify_bn_bf16"
+    fn rocmk_flow_euler_step_f32(x: u64, v: u64, xb: u64, n: u64, dt: f32, st: u64) -> i32 = "rocmk_flow_euler_step_f32"
+    fn rocmk_flow_cfg_euler_step_f32(x: u64, vc: u64, vu: u64, xb: u64, n: u64, cfg: f32, dt: f32, st: u64) -> i32 = "rocmk_flow_cfg_euler_step_f32"
+    fn rocmk_lora_bypass_bf16_inplace(x: u64, bo: u64, dn: u64, up: u64, m: i32, k: i32, r: i32, n: i32, sc: f32, st: u64) -> i32 = "rocmk_lora_bypass_bf16_inplace"
+    fn rocmk_dequant_nvfp4_comfy_to_bf16(w: u64, s: u64, o: u64, n: i32, k: i32, ts: f32, st: u64) -> i32 = "rocmk_dequant_nvfp4_comfy_to_bf16"
+    fn rocmk_layernorm_bf16(x: u64, w: u64, b: u64, o: u64, rw: i32, d: i32, ep: f32, st: u64) -> i32 = "rocmk_layernorm_bf16"
+    fn rocmk_layernorm_f16(x: u64, w: u64, b: u64, o: u64, rw: i32, d: i32, ep: f32, st: u64) -> i32 = "rocmk_layernorm_f16"
+    fn rocmk_layerscale_res_bf16(x: u64, l: u64, r: u64, o: u64, rw: i32, d: i32, st: u64) -> i32 = "rocmk_layerscale_res_bf16"
+    fn rocmk_gelu_f16(x: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_gelu_f16"
+    fn rocmk_gelu_exact_bf16(x: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_gelu_exact_bf16"
+    fn rocmk_relu_f16(x: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_relu_f16"
+    fn rocmk_sigmoid_mul_f16(x: u64, g: u64, o: u64, hw: i32, c: i32, st: u64) -> i32 = "rocmk_sigmoid_mul_f16"
+    fn rocmk_dino_patch16_im2col_bf16(r: u64, c: u64, H: i32, W: i32, st: u64) -> i32 = "rocmk_dino_patch16_im2col_bf16"
+    fn rocmk_dino_rope_bf16(q: u64, k: u64, cs: u64, sn: u64, sq: i32, np: i32, h: i32, hd: i32, st: u64) -> i32 = "rocmk_dino_rope_bf16"
+    fn rocmk_flash_sdpa_bf16_hd64(q: u64, k: u64, v: u64, o: u64, b: i32, hq: i32, hkv: i32, sq: i32, sk: i32, qs: i32, ks: i32, vs: i32, os: i32, sc: f32, st: u64) -> i32 = "rocmk_flash_sdpa_bf16_hd64"
+    fn rocmk_bilinear_nhwc_bf16(s: u64, d: u64, Hi: i32, Wi: i32, Ho: i32, Wo: i32, C: i32, ac: i32, st: u64) -> i32 = "rocmk_bilinear_nhwc_bf16"
+    fn rocmk_bilinear_nhwc_f16(s: u64, d: u64, Hi: i32, Wi: i32, Ho: i32, Wo: i32, C: i32, ac: i32, st: u64) -> i32 = "rocmk_bilinear_nhwc_f16"
+    fn rocmk_avgpool_nhwc_bf16(s: u64, d: u64, Hi: i32, Wi: i32, Ho: i32, Wo: i32, C: i32, st: u64) -> i32 = "rocmk_avgpool_nhwc_bf16"
+    fn rocmk_reflect_conv3x3_nhwc_bf16(x: u64, w: u64, b: u64, y: u64, H: i32, W: i32, Ci: i32, Co: i32, st: u64) -> i32 = "rocmk_reflect_conv3x3_nhwc_bf16"
+    fn rocmk_naf_rope_nhwc_bf16(x: u64, p: u64, H: i32, W: i32, nh: i32, dh: i32, st: u64) -> i32 = "rocmk_naf_rope_nhwc_bf16"
+    fn rocmk_naf_na2d_bf16(q: u64, k: u64, v: u64, o: u64, H: i32, W: i32, h: i32, w: i32, nh: i32, dqk: i32, dv: i32, kh: i32, kw: i32, sc: f32, st: u64) -> i32 = "rocmk_naf_na2d_bf16"
+    fn rocmk_swin_window_attn_f16(qkv: u64, rt: u64, ri: u64, sm: u64, o: u64, nw: i32, nmw: i32, N: i32, h: i32, hd: i32, sc: f32, st: u64) -> i32 = "rocmk_swin_window_attn_f16"
+    fn rocmk_deform_conv2d_nhwc_f16(x: u64, of: u64, mk: u64, w: u64, b: u64, y: u64, H: i32, W: i32, Ci: i32, Co: i32, Kh: i32, Kw: i32, pd: i32, sg: i32, st: u64) -> i32 = "rocmk_deform_conv2d_nhwc_f16"
+    fn rocmk_mh_qk_rmsnorm_rope_bf16(q: u64, k: u64, qw: u64, kw: u64, cs: u64, sn: u64, sq: i32, sk: i32, h: i32, hd: i32, qs: i32, ks: i32, dr: i32, ep: f32, st: u64) -> i32 = "rocmk_mh_qk_rmsnorm_rope_bf16"
+    fn rocmk_backproj_sample_bf16(cr: u64, fm: u64, wc: u64, fp: f32, ms: f32, ir: f32, fh: i32, fw: i32, C: i32, N: i32, cr_r: i32, of: u64, os: i32, oc: i32, wm: f32, st: u64) -> i32 = "rocmk_backproj_sample_bf16"
+    fn rocmk_dense_conv3d_bf16(x: u64, w: u64, b: u64, r: u64, y: u64, D: i32, H: i32, W: i32, Ci: i32, Co: i32, ks: i32, st: u64) -> i32 = "rocmk_dense_conv3d_bf16"
+    fn rocmk_pixel_shuffle_3d_bf16(x: u64, o: u64, D: i32, H: i32, W: i32, Co: i32, st: u64) -> i32 = "rocmk_pixel_shuffle_3d_bf16"
+    fn rocmk_sparse_hash_build(c: u64, N: i32, W: i32, H: i32, D: i32, k: u64, v: u64, cap: u32, st: u64) -> i32 = "rocmk_sparse_hash_build"
+    fn rocmk_sparse_subm_conv3d_bf16(f: u64, c: u64, k: u64, v: u64, cap: u32, w: u64, b: u64, o: u64, N: i32, W: i32, H: i32, D: i32, Ci: i32, Co: i32, st: u64) -> i32 = "rocmk_sparse_subm_conv3d_bf16"
+    fn rocmk_render_mesh_normals(v: u64, vn: u64, f: u64, nf: i32, cam: u64, res: i32, zb: u64, on: u64, om: u64, od: u64, st: u64) -> i32 = "rocmk_render_mesh_normals"
+    fn rocmk_sparse_subdiv_gather_bf16(s: u64, i: u64, o: u64, m: i32, c: i32, st: u64) -> i32 = "rocmk_sparse_subdiv_gather_bf16"
+    fn rocmk_sparse_skip_add_bf16(h: u64, sk: u64, m: i32, co: i32, cs: i32, st: u64) -> i32 = "rocmk_sparse_skip_add_bf16"
+    fn rocmk_rescale_cfg_euler_step_f32(x: u64, vc: u64, vu: u64, ob: u64, n: u64, sg: f32, dt: f32, cfg: f32, ml: f32, st: u64) -> i32 = "rocmk_rescale_cfg_euler_step_f32"
+    fn rocmk_scatter_bg_tokens_bf16(pf: u64, ki: u64, xf: u64, bf: u64, df: u64, nf: i32, nk: i32, d: i32, sg: f32, st: u64) -> i32 = "rocmk_scatter_bg_tokens_bf16"
+    fn rocmk_uv_eval_texels_pn(v: u64, vn: u64, f: u64, fi: u64, b: u64, cp: u64, k: i32, op: u64, on: u64, st: u64) -> i32 = "rocmk_uv_eval_texels_pn"
+    fn rocmk_depth_edges_fade(d: u64, h: i32, w: i32, oh: f32, th: f32, ku: u64, ff: u64, st: u64) -> i32 = "rocmk_depth_edges_fade"
+    fn rocmk_finalize_uv_proj(nm: u64, dn: u64, cp: u64, k: i32, r: i32, orgb: u64, ov: u64, st: u64) -> i32 = "rocmk_finalize_uv_proj"
+    fn rocmk_rgb_u8_to_f32(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_rgb_u8_to_f32"
+    fn rocmk_rgb_f32_to_u8(s: u64, d: u64, n: u64, st: u64) -> i32 = "rocmk_rgb_f32_to_u8"
+    fn rocmk_conv2d_nhwc_f16(x: u64, w: u64, b: u64, r: u64, y: u64, H: i32, W: i32, Ci: i32, Co: i32, Kh: i32, Kw: i32, sh: i32, sw: i32, ph: i32, pw: i32, st: u64) -> i32 = "rocmk_conv2d_nhwc_f16"
+    fn rocmk_fold_bn_conv_f16(wo: u64, bc: u64, bw: u64, bb: u64, bm: u64, bv: u64, oo: u64, ob: u64, Co: i32, Ci: i32, ka: i32, ep: f32, st: u64) -> i32 = "rocmk_fold_bn_conv_f16"
+    fn rocmk_birefnet_img_norm_f16(r: u64, o: u64, H: i32, W: i32, st: u64) -> i32 = "rocmk_birefnet_img_norm_f16"
+    fn rocmk_swin_win_part_f16(x: u64, o: u64, H: i32, W: i32, C: i32, wn: i32, sh: i32, st: u64) -> i32 = "rocmk_swin_win_part_f16"
+    fn rocmk_swin_win_rev_f16(wx: u64, o: u64, H: i32, W: i32, C: i32, wn: i32, sh: i32, st: u64) -> i32 = "rocmk_swin_win_rev_f16"
+    fn rocmk_swin_patch_merge_f16(x: u64, o: u64, H: i32, W: i32, C: i32, st: u64) -> i32 = "rocmk_swin_patch_merge_f16"
+    fn rocmk_concat_ch_f16(a: u64, b: u64, o: u64, hw: i32, ca: i32, cb: i32, st: u64) -> i32 = "rocmk_concat_ch_f16"
+    fn rocmk_avgpool1x1_nhwc_f16(x: u64, o: u64, hw: i32, C: i32, st: u64) -> i32 = "rocmk_avgpool1x1_nhwc_f16"
+    fn rocmk_bcast_spatial_f16(x: u64, o: u64, hw: i32, C: i32, st: u64) -> i32 = "rocmk_bcast_spatial_f16"
+    fn rocmk_birefnet_patches_f16(i: u64, o: u64, H: i32, W: i32, th: i32, tw: i32, st: u64) -> i32 = "rocmk_birefnet_patches_f16"
+    fn rocmk_sigmoid_to_u8_f16(l: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_sigmoid_to_u8_f16"
+    fn rocmk_orient_visible_faces(v: u64, f: u64, nf: i32, ca: u64, nc: i32, r: i32, zb: u64, vt: u64, st: u64) -> i32 = "rocmk_orient_visible_faces"
+    fn rocmk_project_view_uv_cam16(p: u64, n: u64, k: u64, cam: u64, vw: u64, h: i32, w: i32, dep: u64, kp: u64, fd: u64, be: f32, nm: u64, dn: u64, st: u64) -> i32 = "rocmk_project_view_uv_cam16"
+    fn rocmk_depth_edges_fade_v2(d: u64, vw: u64, h: i32, w: i32, oh: f32, th: f32, ku: u64, ff: u64, st: u64) -> i32 = "rocmk_depth_edges_fade_v2"
+    fn rocmk_solid_remesh_mt(@ptr vi: [f32], @ptr fi: [i32], nv: i32, nf: i32, gr: i32, sr: f32, sp: i32, @ptr mut ov: [f32], @ptr mut of: [i32], mv: i32, mf: i32, mut onv: i32, mut onf: i32, st: u64) -> i32 = "rocmk_solid_remesh_mt"
+    fn rocmk_finalize_uv_proj_vcol(nm: u64, dn: u64, cp: u64, fi: u64, br: u64, fc: u64, vc: u64, vk: u64, k: i32, orgb: u64, ov: u64, st: u64) -> i32 = "rocmk_finalize_uv_proj_vcol"
+    fn rocmk_bf16_sub_out(a: u64, b: u64, o: u64, n: u64, st: u64) -> i32 = "rocmk_bf16_sub_out"
+    fn rocmk_bf16_add_inplace(d: u64, dl: u64, n: u64, st: u64) -> i32 = "rocmk_bf16_add_inplace"
+    fn rocmk_bf16_sub_l1_ratio(a: u64, b: u64, p: u64, r: u64, s2: u64, n: u64, st: u64) -> i32 = "rocmk_bf16_sub_l1_ratio"
+    fn pfc_slot_copy_record(slot: i32) -> i32 = "pfc_slot_copy_record"
+    fn pfc_slot_compute_wait_copy(slot: i32) -> i32 = "pfc_slot_compute_wait_copy"
+    fn pfc_slot_compute_record(slot: i32) -> i32 = "pfc_slot_compute_record"
+    fn pfc_slot_copy_wait_compute(slot: i32) -> i32 = "pfc_slot_copy_wait_compute"
+    fn pfc_memcpy_h2h_raw(dst: u64, src: u64, bytes: u64) -> i32 = "pfc_memcpy_h2h_raw"
+    fn pfc_host_register_ro(addr: u64, bytes: u64) -> i32 = "pfc_host_register_ro"
+    fn pfc_host_unregister(addr: u64) = "pfc_host_unregister"
+}
+
+@derive(Copy, Eq, Show)
+pub enum GemmPrecision {
+    Fp16F32,
+    Fp16F16,
+    Bf16F32,
+    Int8I32,
+    Fp8E4M3,
+    NvFp4,
+    MxFp8,
+}
+
+@derive(Eq, Show)
+pub enum CudaError {
+    InitFailed(i32),
+    AllocFailed(u64),
+    ArenaOverflow { requested: u64, remaining: u64 },
+    GemmFailed { kind: i32, status: i32 },
+    CopyFailed(i32),
+    GraphFailed(i32),
+    MmapFailed(str),
+    PtxCompileFailed(str),
+    PtxSymbolNotFound(str),
+    PtxLaunchFailed(i32),
+}
+
+pub linear struct GpuBuf {
+    priv ptr: u64,
+    priv bytes: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuSlice {
+    pub ptr: u64,
+    pub bytes: u64,
+}
+
+pub linear struct VramArena {
+    priv base_ptr: u64,
+    priv capacity: u64,
+    priv offset: u64,
+    priv peak: u64,
+}
+
+pub linear struct PinnedHostArena {
+    priv base_ptr: u64,
+    priv capacity: u64,
+    priv offset: u64,
+    priv peak: u64,
+}
+
+pub linear struct CudaGraph {
+    priv handle: u64,
+}
+
+pub linear struct MmapFile {
+    pub addr: u64,
+    pub size: u64,
+}
+
+pub linear struct GraphSlot {
+    pub key: str,
+    pub graph: Option<CudaGraph>,
+}
+
+pub fn align_up(n: u64, align: u64) -> u64 {
+    if align == 0u64 { return n }
+    let rem: u64 = n % align
+    if rem == 0u64 { n } else { n + (align - rem) }
+}
+
+pub fn precision_code(p: GemmPrecision) -> i32 {
+    match p {
+        .Fp16F32 => 0i32,
+        .Fp16F16 => 1i32,
+        .Bf16F32 => 2i32,
+        .Int8I32 => 3i32,
+        .Fp8E4M3 => 4i32,
+        .NvFp4 => 5i32,
+        .MxFp8 => 6i32,
+    }
+}
+
+pub fn init_cuda() -> str needs { CudaApi } fails { CudaError } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for _ in 0u64..256u64 { buf.push(0u8) }
+    let len: i32 = CudaApi.pfc_init(mut buf.items.slice_mut(0u64, 256u64))
+    if len < 0i32 { fail .InitFailed(len) }
+    try { std.text.from_utf8_slice(buf.slice(0u64, len.to_u64()).view_of())? } catch { std.Malformed { .. } => "AMD Radeon RX 7900 XT (ROCm)" }
+}
+
+pub fn shutdown_cuda() needs { CudaApi } { CudaApi.pfc_shutdown() }
+pub fn cudnn_available() -> bool needs { CudaApi } { CudaApi.pfc_cudnn_available() != 0i32 }
+pub fn set_autotune(enabled: bool) needs { CudaApi } { CudaApi.pfc_set_autotune(if enabled { 1i32 } else { 0i32 }) }
+pub fn compute_stream() -> u64 needs { CudaApi } { CudaApi.pfc_compute_stream() }
+pub fn copy_stream() -> u64 needs { CudaApi } { CudaApi.pfc_copy_stream() }
+pub fn sync() needs { CudaApi } { let _ = CudaApi.pfc_sync() }
+pub fn sync_copy() needs { CudaApi } { let _ = CudaApi.pfc_sync_copy() }
+pub fn vram_used_mb() -> f64 needs { CudaApi } { CudaApi.pfc_vram_used_mb() }
+pub fn vram_free_bytes() -> u64 needs { CudaApi } { CudaApi.pfc_vram_free_bytes() }
+pub fn vram_total_bytes() -> u64 needs { CudaApi } { CudaApi.pfc_vram_total_bytes() }
+pub fn gpu_sm_arch() -> i32 needs { CudaApi } { CudaApi.pfc_gpu_sm_arch() }
+pub fn gpu_philox_max_grid() -> i32 needs { CudaApi } { CudaApi.pfc_gpu_philox_max_grid() }
+pub fn debug_flags() -> i32 needs { CudaApi } { CudaApi.pfc_debug_flags() }
+pub fn prof_mark(stage: i32) needs { CudaApi } { CudaApi.pfc_prof_mark(stage) }
+
+pub fn gpu_alloc(bytes: u64) -> GpuBuf needs { CudaApi } fails { CudaError } {
+    let aligned: u64 = align_up(if bytes == 0u64 { 256u64 } else { bytes }, 256u64)
+    let p: u64 = CudaApi.pfc_alloc(aligned)
+    if p == 0u64 { fail .AllocFailed(aligned) }
+    GpuBuf { ptr: p, bytes: aligned }
+}
+pub fn gpu_free(move buf: GpuBuf) needs { CudaApi } { let GpuBuf { ptr, .. } = move buf; CudaApi.pfc_free(ptr) }
+pub fn gpu_slice(buf: GpuBuf) -> GpuSlice { GpuSlice { ptr: buf.ptr, bytes: buf.bytes } }
+
+pub fn arena_create(capacity_bytes: u64) -> VramArena needs { CudaApi } fails { CudaError } {
+    let cap: u64 = align_up(capacity_bytes, 4096u64)
+    let p: u64 = CudaApi.pfc_alloc(cap)
+    if p == 0u64 { fail .AllocFailed(cap) }
+    VramArena { base_ptr: p, capacity: cap, offset: 0u64, peak: 0u64 }
+}
+pub fn arena_alloc(mut arena: VramArena, bytes: u64) -> GpuSlice fails { CudaError } {
+    let aligned: u64 = align_up(if bytes == 0u64 { 256u64 } else { bytes }, 256u64)
+    if aligned > arena.capacity - arena.offset { fail .ArenaOverflow { requested: aligned, remaining: arena.capacity - arena.offset } }
+    let ptr: u64 = arena.base_ptr + arena.offset
+    arena.offset += aligned
+    if arena.offset > arena.peak { arena.peak = arena.offset }
+    GpuSlice { ptr, bytes: aligned }
+}
+pub fn arena_reset(mut arena: VramArena) { arena.offset = 0u64 }
+pub fn arena_offset(arena: VramArena) -> u64 { arena.offset }
+pub fn arena_rewind(mut arena: VramArena, mark: u64) { if mark <= arena.capacity { arena.offset = mark } }
+pub fn arena_peak_bytes(arena: VramArena) -> u64 { arena.peak }
+pub fn arena_destroy(move arena: VramArena) needs { CudaApi } { let VramArena { base_ptr, .. } = move arena; CudaApi.pfc_free(base_ptr) }
+
+pub fn host_arena_create(capacity_bytes: u64) -> PinnedHostArena needs { CudaApi } fails { CudaError } {
+    let cap: u64 = align_up(capacity_bytes, 4096u64)
+    let p: u64 = CudaApi.pfc_host_alloc_pinned(cap)
+    if p == 0u64 { fail .AllocFailed(cap) }
+    PinnedHostArena { base_ptr: p, capacity: cap, offset: 0u64, peak: 0u64 }
+}
+pub fn host_arena_alloc(mut arena: PinnedHostArena, bytes: u64) -> GpuSlice fails { CudaError } {
+    let aligned: u64 = align_up(if bytes == 0u64 { 256u64 } else { bytes }, 256u64)
+    if aligned > arena.capacity - arena.offset { fail .ArenaOverflow { requested: aligned, remaining: arena.capacity - arena.offset } }
+    let ptr: u64 = arena.base_ptr + arena.offset
+    arena.offset += aligned
+    if arena.offset > arena.peak { arena.peak = arena.offset }
+    GpuSlice { ptr, bytes: aligned }
+}
+pub fn host_arena_destroy(move arena: PinnedHostArena) needs { CudaApi } { let PinnedHostArena { base_ptr, .. } = move arena; CudaApi.pfc_host_free_pinned(base_ptr) }
+
+pub fn copy_d2h_raw_async(host_dst_ptr: u64, dev_src_ptr: u64, bytes: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_d2h_raw_async(host_dst_ptr, dev_src_ptr, bytes); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn fill_fp16(dst: GpuSlice, count: u64, val: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_fill_fp16(dst.ptr, count, val); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn fill_i8(dst: GpuSlice, count: u64, val: i32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_fill_i8(dst.ptr, count, val); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn fill_fp8_e4m3(dst: GpuSlice, count: u64, raw_byte: u32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_fill_fp8_e4m3_val(dst.ptr, count, raw_byte); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn fill_nvfp4_half(dst: GpuSlice, elem_count: u64, scale_dst: GpuSlice, scale_count: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_fill_nvfp4_ones(dst.ptr, elem_count, scale_dst.ptr, scale_count); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn read_fp16_first(src: GpuSlice) -> f32 needs { CudaApi } { CudaApi.pfc_read_fp16_first(src.ptr) }
+pub fn read_i32_first(src: GpuSlice) -> i32 needs { CudaApi } { CudaApi.pfc_read_i32_first(src.ptr) }
+pub fn read_f32_first(src: GpuSlice) -> f32 needs { CudaApi } { CudaApi.pfc_read_f32_first(src.ptr) }
+pub fn read_bf16_first(src: GpuSlice) -> f32 needs { CudaApi } { CudaApi.pfc_read_bf16_first(src.ptr) }
+pub fn fill_f32(dst: GpuSlice, count: u64, val: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_fill_f32(dst.ptr, count, val); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn memset_zero(dst: GpuSlice, bytes: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memset_zero(dst.ptr, bytes); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn copy_h2d_bytes(dst: GpuSlice, host_bytes: [u8]) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_h2d_bytes(dst.ptr, host_bytes); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn copy_h2d_raw_async(dst: GpuSlice, host_ptr: u64, bytes: u64, use_copy_stream: bool) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_h2d_raw_async(dst.ptr, host_ptr, bytes, if use_copy_stream { 1i32 } else { 0i32 }); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn copy_h2d_pinned(dst: GpuSlice, host_ptr: u64, bytes: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_h2d_pinned(dst.ptr, host_ptr, bytes); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn copy_d2h_bytes(mut host_dst: [u8], src: GpuSlice) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_d2h_bytes(mut host_dst, src.ptr); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn copy_d2d_async(dst_ptr: u64, src_ptr: u64, bytes: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_d2d_async(dst_ptr, src_ptr, bytes); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn copy_h2h_raw(dst_ptr: u64, src_ptr: u64, bytes: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_memcpy_h2h_raw(dst_ptr, src_ptr, bytes); if st != 0i32 { fail .CopyFailed(st) }
+}
+pub fn slot_copy_record(slot: i32) needs { CudaApi } { let _ = CudaApi.pfc_slot_copy_record(slot) }
+pub fn slot_compute_wait_copy(slot: i32) needs { CudaApi } { let _ = CudaApi.pfc_slot_compute_wait_copy(slot) }
+pub fn slot_compute_record(slot: i32) needs { CudaApi } { let _ = CudaApi.pfc_slot_compute_record(slot) }
+pub fn slot_copy_wait_compute(slot: i32) needs { CudaApi } { let _ = CudaApi.pfc_slot_copy_wait_compute(slot) }
+pub fn host_register_ro(addr: u64, bytes: u64) -> bool needs { CudaApi } { CudaApi.pfc_host_register_ro(addr, bytes) == 0i32 }
+pub fn host_unregister(addr: u64) needs { CudaApi } { CudaApi.pfc_host_unregister(addr) }
+
+pub fn gemm(prec: GemmPrecision, a: GpuSlice, b: GpuSlice, c: GpuSlice, m: i32, n: i32, k: i32, trans_b: bool, beta: f32) needs { CudaApi } fails { CudaError } {
+    let code = precision_code(prec)
+    let st = CudaApi.pfc_lt_gemm(code, a.ptr, b.ptr, c.ptr, m, n, k, if trans_b { 1i32 } else { 0i32 }, beta)
+    if st != 0i32 { fail .GemmFailed { kind: code, status: st } }
+}
+pub fn gemm_ab(prec: GemmPrecision, a_ptr: u64, b_ptr: u64, c_ptr: u64, d_ptr: u64, m: i32, n: i32, k: i32, trans_b: bool, alpha: f32, beta: f32) needs { CudaApi } fails { CudaError } {
+    let code = precision_code(prec)
+    let st = CudaApi.pfc_lt_gemm_ab(code, a_ptr, b_ptr, c_ptr, d_ptr, m, n, k, if trans_b { 1i32 } else { 0i32 }, alpha, beta)
+    if st != 0i32 { fail .GemmFailed { kind: code, status: st } }
+}
+pub fn gemm_bf16_bias(a: GpuSlice, b: GpuSlice, bias_ptr: u64, res_ptr: u64, d: GpuSlice, m: i32, n: i32, k: i32, trans_b: bool, beta: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_bf16_bias(a.ptr, b.ptr, bias_ptr, res_ptr, d.ptr, m, n, k, if trans_b { 1i32 } else { 0i32 }, beta)
+    if st != 0i32 { fail .GemmFailed { kind: 2i32, status: st } }
+}
+pub fn nvfp4_scale_bytes(rows: u64, cols: u64) -> u64 { align_up(rows, 128u64) * align_up(cols / 16u64, 4u64) }
+pub fn mxfp8_scale_bytes(rows: u64, cols: u64) -> u64 { align_up(rows, 128u64) * align_up(cols / 32u64, 4u64) }
+pub fn gemm_fp8_scaled(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, c: GpuSlice, m: i32, n: i32, k: i32, beta: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_fp8_scaled(a.ptr, a_s.ptr, b.ptr, b_s.ptr, c.ptr, m, n, k, beta); if st != 0i32 { fail .GemmFailed { kind: 4i32, status: st } }
+}
+pub fn gemm_mxfp8(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, bi: u64, re: u64, d: GpuSlice, m: i32, n: i32, k: i32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_mxfp8(a.ptr, a_s.ptr, b.ptr, b_s.ptr, bi, re, d.ptr, m, n, k); if st != 0i32 { fail .GemmFailed { kind: 6i32, status: st } }
+}
+pub fn gemm_nvfp4(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, c: GpuSlice, m: i32, n: i32, k: i32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_nvfp4(a.ptr, a_s.ptr, b.ptr, b_s.ptr, c.ptr, m, n, k); if st != 0i32 { fail .GemmFailed { kind: 5i32, status: st } }
+}
+pub fn gemm_nvfp4_ex(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, bi: u64, re: u64, d: GpuSlice, m: i32, n: i32, k: i32, al: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_nvfp4_ex(a.ptr, a_s.ptr, b.ptr, b_s.ptr, bi, re, d.ptr, m, n, k, al); if st != 0i32 { fail .GemmFailed { kind: 5i32, status: st } }
+}
+pub fn gemm_nvfp4_bf16(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, bi: u64, re: u64, d: GpuSlice, m: i32, n: i32, k: i32, ad: u64) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_nvfp4_bf16(a.ptr, a_s.ptr, b.ptr, b_s.ptr, bi, re, d.ptr, m, n, k, ad); if st != 0i32 { fail .GemmFailed { kind: 7i32, status: st } }
+}
+pub fn gemm_nvfp4_bf16_host(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, bi: u64, re: u64, d: GpuSlice, m: i32, n: i32, k: i32, al: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_nvfp4_bf16_host(a.ptr, a_s.ptr, b.ptr, b_s.ptr, bi, re, d.ptr, m, n, k, al); if st != 0i32 { fail .GemmFailed { kind: 9i32, status: st } }
+}
+pub fn gemm_fp8_bf16(a: GpuSlice, a_s: GpuSlice, b: GpuSlice, b_s: GpuSlice, d: GpuSlice, m: i32, n: i32, k: i32, beta: f32) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_lt_gemm_fp8_bf16(a.ptr, a_s.ptr, b.ptr, b_s.ptr, d.ptr, m, n, k, beta); if st != 0i32 { fail .GemmFailed { kind: 8i32, status: st } }
+}
+
+pub fn cudnn_conv2d_nhwc(
+    x: GpuSlice, w_ohwi: GpuSlice, bias_ptr: u64, res_ptr: u64, y: GpuSlice,
+    b: i32, h: i32, w_px: i32, cin: i32, cout: i32, kh: i32, kw: i32, sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, groups: i32, is_bf16: bool, fast_f16: bool,
+) -> i32 needs { CudaApi } {
+    CudaApi.pfc_cudnn_conv2d_nhwc(x.ptr, w_ohwi.ptr, bias_ptr, res_ptr, y.ptr, b, h, w_px, cin, cout, kh, kw, sh, sw, ph, pw, dh, dw, groups, if is_bf16 { 1i32 } else { 0i32 }, if fast_f16 { 1i32 } else { 0i32 })
+}
+pub fn cudnn_conv3x3_nhwc_f16(
+    x: GpuSlice, w_ohwi: GpuSlice, bias_ptr: u64, res_ptr: u64, y: GpuSlice,
+    b: i32, h: i32, w_px: i32, cin: i32, cout: i32, stride: i32, fast_f16: bool,
+) -> i32 needs { CudaApi } {
+    CudaApi.pfc_cudnn_conv3x3_nhwc_f16(x.ptr, w_ohwi.ptr, bias_ptr, res_ptr, y.ptr, b, h, w_px, cin, cout, stride, if fast_f16 { 1i32 } else { 0i32 })
+}
+
+pub fn graph_begin() needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_graph_begin(); if st != 0i32 { fail .GraphFailed(st) }
+}
+pub fn graph_end() -> CudaGraph needs { CudaApi } fails { CudaError } {
+    let h = CudaApi.pfc_graph_end_instantiate(); if h == 0u64 { fail .GraphFailed(-1i32) }; CudaGraph { handle: h }
+}
+pub fn graph_launch(g: CudaGraph) needs { CudaApi } fails { CudaError } {
+    let st = CudaApi.pfc_graph_launch(g.handle); if st != 0i32 { fail .GraphFailed(st) }
+}
+pub fn graph_destroy(move g: CudaGraph) needs { CudaApi } { let CudaGraph { handle } = move g; CudaApi.pfc_graph_destroy(handle) }
+
+pub fn mmap_open(path: str) -> MmapFile needs { CudaApi } fails { CudaError } {
+    let size: u64 = 0u64
+    let addr = CudaApi.pfc_mmap_open(path, mut size)
+    if addr == 0u64 { fail .MmapFailed(path.clone()) }
+    MmapFile { addr, size }
+}
+pub fn mmap_close(move f: MmapFile) needs { CudaApi } { let MmapFile { addr, size } = move f; CudaApi.pfc_mmap_close(addr, size) }
+
+pub fn new_graph_slot() -> GraphSlot { GraphSlot { key: "", graph: .None } }
+pub fn clear_graph_slot(mut s: GraphSlot) needs { CudaApi } {
+    let old = std.mem.replace(mut s.graph, .None)
+    match move old { .Some(g) => graph_destroy(move g), .None => () }
+    s.key = ""
+}
+pub fn destroy_graph_slot(move s: GraphSlot) needs { CudaApi } {
+    let GraphSlot { graph, .. } = move s
+    match move graph { .Some(g) => graph_destroy(move g), .None => () }
+}
+
+test "rocm pf_cuda init and vram arena" {
+    provide { CudaApi } {
+        let info = try { init_cuda()? } catch { _ => "" }
+        assert !info.is_empty()
+        let a = try { arena_create(1024u64 * 1024u64)? } catch { _ => { assert false; return } }
+        let s = try { arena_alloc(mut a, 4096u64)? } catch { _ => { arena_destroy(move a); assert false; return } }
+        assert s.ptr != 0u64
+        arena_destroy(move a)
+    }
+}

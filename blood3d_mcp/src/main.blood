@@ -1,0 +1,598 @@
+namespace blood3d_mcp
+
+// Pure Blood stdio JSON-RPC 2.0 MCP Server (replaces Rust comfyui-studio-mcp).
+// Zero bloat, tiny RSS (<10 MB), instant startup (<5 ms), direct ROCm sysfs/HIP telemetry,
+// native Blood ONNX auto-framing, Qwen4-VL single/multi-photo character detail inference,
+// and Blood-ROCm accelerated 4-View Pixal3D + UltraTex 4K PBR generation!
+
+fn write_line_stdout(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try std.sys.Stdio.write_out(b)
+}
+
+fn json_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+fn json_err(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+}
+
+fn tool_definitions_json() -> str {
+    r#"[
+  {
+    "name": "comfy3d",
+    "description": "Blood + ROCm ONE-SHOT Image / Multi-Reference / Turnaround Sheet / Text -> 4K PBR .glb 3D model on AMD RX 7900 XT. Infers complete 360-degree character anatomy (including back/side views, wings, tail, ears, antennae, and un-cropped footwear) from even 1 single photo or multiple reference photos via Qwen4-VL + FLUX.2-Klein 4-View T-Pose synthesis -> Pixal3D Multi-View -> Blood-ROCm 4K UltraTex PBR + Pass-2 HD Face Zoom.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "image_path": {"type": "string", "description": "Absolute path to primary input image (single photo, illustration, or turnaround sheet)."},
+        "reference_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional additional reference photos of the same character for multi-reference detail inference."},
+        "prompt": {"type": "string", "description": "Optional text description or extra character detail cues."},
+        "sheet_order": {"type": "array", "items": {"type": "string", "enum": ["front", "left", "back", "right", "skip"]}},
+        "quality": {"type": "string", "enum": ["fast", "game_prop", "hero", "ultra", "studio_aaa", "studio_max"], "default": "studio_aaa"},
+        "clean_3d_preprocess": {"type": "boolean"},
+        "infer_multiview": {"type": "boolean", "default": true, "description": "Synthesize 4-view T-pose turnaround from 1 photo for Pixal3D Multi-View + 4-view UltraTex."},
+        "rig_pose": {"type": "string", "enum": ["t_pose", "a_pose", "none"], "default": "t_pose"},
+        "precision": {"type": "string", "enum": ["auto", "int8_convrot", "bf16"], "default": "auto"},
+        "target_tris": {"type": "integer", "minimum": 1000, "maximum": 1000000},
+        "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096]},
+        "name": {"type": "string"},
+        "seed": {"type": "integer"},
+        "remove_bg": {"type": "boolean", "default": true},
+        "wait": {"type": "boolean", "default": true}
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "comfy_status",
+    "description": "Direct Blood sysfs + ROCm HIP telemetry for AMD RX 7900 XT (VRAM, GTT, temps, power, utilization, per-PID VRAM, ComfyUI & Qwen4 status) in <1 ms.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+  },
+  {
+    "name": "list_models",
+    "description": "List installed ComfyUI diffusion models, checkpoints, text encoders, VAEs, samplers, schedulers, and Blood 3D presets.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+  },
+  {
+    "name": "list_loras",
+    "description": "List installed LoRAs with Blood zero-copy safetensors header metadata (base model, rank/dim, trigger words).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"query": {"type": "string"}},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "generate_image",
+    "description": "Generate a 2D image via ComfyUI (Z-Image-Turbo INT8 ConvRot / FLUX.2-Klein / Checkpoints + multi-LoRA chaining).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "prompt": {"type": "string"},
+        "negative_prompt": {"type": "string"},
+        "preset": {"type": "string", "enum": ["z_turbo_fast", "z_turbo_quality", "z_turbo_portrait", "z_turbo_landscape", "flux2_klein_int8"]},
+        "model": {"type": "string"},
+        "checkpoint": {"type": "string"},
+        "width": {"type": "integer"},
+        "height": {"type": "integer"},
+        "steps": {"type": "integer"},
+        "cfg": {"type": "number"},
+        "sampler_name": {"type": "string"},
+        "scheduler": {"type": "string"},
+        "shift": {"type": "number"},
+        "denoise": {"type": "number"},
+        "batch_size": {"type": "integer"},
+        "seed": {"type": "integer"},
+        "init_image_path": {"type": "string"},
+        "filename_prefix": {"type": "string"}
+      },
+      "required": ["prompt"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "img_to_3d",
+    "description": "Convert a single 2D image into a 4K PBR .glb via Blood + ROCm Pixal3D/TRELLIS.2.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "image_path": {"type": "string"},
+        "engine": {"type": "string", "enum": ["pixal3d", "trellis2"], "default": "pixal3d"},
+        "precision": {"type": "string", "enum": ["auto", "int8_convrot", "bf16"], "default": "auto"},
+        "quality": {"type": "string", "enum": ["fast", "game_prop", "hero", "ultra", "studio_aaa", "studio_max"], "default": "studio_aaa"},
+        "target_tris": {"type": "integer"},
+        "texture_size": {"type": "integer"},
+        "texturer": {"type": "string", "enum": ["ultratex", "voxel"]},
+        "name": {"type": "string"},
+        "remove_bg": {"type": "boolean", "default": true},
+        "seed": {"type": "integer"},
+        "wait": {"type": "boolean", "default": true}
+      },
+      "required": ["image_path"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "text_to_3d",
+    "description": "Generate a game-ready PBR .glb directly from a text prompt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "prompt": {"type": "string"},
+        "engine": {"type": "string", "enum": ["pixal3d", "trellis2"], "default": "pixal3d"},
+        "precision": {"type": "string", "enum": ["auto", "int8_convrot", "bf16"], "default": "auto"},
+        "quality": {"type": "string", "enum": ["fast", "game_prop", "hero", "ultra", "studio_aaa", "studio_max"], "default": "studio_aaa"},
+        "target_tris": {"type": "integer"},
+        "texture_size": {"type": "integer"},
+        "texturer": {"type": "string", "enum": ["ultratex", "voxel"]},
+        "name": {"type": "string"},
+        "seed": {"type": "integer"},
+        "wait": {"type": "boolean", "default": true}
+      },
+      "required": ["prompt"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "multiview_to_3d",
+    "description": "Convert a character turnaround sheet or explicit front/left/back/right views into a 4K PBR .glb.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sheet_path": {"type": "string"},
+        "sheet_order": {"type": "array", "items": {"type": "string"}},
+        "front": {"type": "string"},
+        "left": {"type": "string"},
+        "back": {"type": "string"},
+        "right": {"type": "string"},
+        "fov": {"type": "number", "default": 20.0},
+        "precision": {"type": "string", "default": "auto"},
+        "quality": {"type": "string", "default": "studio_aaa"},
+        "target_tris": {"type": "integer"},
+        "texture_size": {"type": "integer"},
+        "name": {"type": "string"},
+        "seed": {"type": "integer"},
+        "wait": {"type": "boolean", "default": true}
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "generate_pbr_material",
+    "description": "Generate a seamless tileable 5-map PBR material set (BaseColor, Normal, 16-bit Height, Roughness, AO) via Blood-ROCm Comfy Tatami.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {"type": "string", "enum": ["text2mat", "img2mat"], "default": "text2mat"},
+        "prompt": {"type": "string"},
+        "image_path": {"type": "string"},
+        "width": {"type": "integer", "default": 1024},
+        "height": {"type": "integer", "default": 1024},
+        "steps": {"type": "integer", "default": 8},
+        "seamless": {"type": "boolean", "default": true},
+        "name": {"type": "string"},
+        "seed": {"type": "integer"}
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "list_pbr_materials",
+    "description": "List generated Comfy Tatami seamless 5-map PBR materials.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+  },
+  {
+    "name": "toggle_qwen",
+    "description": "Start/stop/restart local Qwen4 LLM (localamd-llm.service) to manage RX 7900 XT VRAM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"action": {"type": "string", "enum": ["on", "off", "start", "stop", "restart"]}},
+      "required": ["action"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "free_vram",
+    "description": "Flush ComfyUI cached models and trim CPU heap immediately.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+  }
+]"#
+}
+
+fn get_str_opt(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+fn get_u64_opt(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+fn get_i64_opt(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(x) { x.as_i64() } else { .None }
+}
+
+fn get_f64_opt(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+fn get_bool_opt(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) { x.as_bool() } else { .None }
+}
+
+fn parse_str_list_opt(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    if v.get_view(key) is .Some(arr) {
+        if arr is .List { items } {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) { out.push(move s) }
+            }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+fn handle_comfy_status(cfg: blood3d_core.StudioConfig) -> str needs {
+    std.sys.Fs, http.Client, blood3d_rocm.HipKernels
+} {
+    let gpu = blood3d_rocm.read_amd_gpu_telemetry()
+    let comfy_ok = blood3d_core.comfy_is_online(cfg)
+    let qwen_ok = (try blood3d_core.http_get_text("${cfg.qwen_url}/v1/models", 1500u64)).is_ok()
+    let dash_ok = (try blood3d_core.http_get_text("${cfg.dashboard_url}/api/status", 1500u64)).is_ok()
+    let gpu_j = std.json.encode(gpu)
+    "{\"engine\":\"blood3d-mcp\",\"comfy_url\":${std.json.encode(cfg.comfy_url)},\"dashboard_url\":${std.json.encode(cfg.dashboard_url)},\"comfy_online\":${comfy_ok},\"qwen_online\":${qwen_ok},\"dashboard_online\":${dash_ok},\"gpu\":${gpu_j}}"
+}
+
+fn handle_list_loras(cfg: blood3d_core.StudioConfig, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let q = ascii_lower((get_str_opt(args, "query") ?? "").trim())
+    let loras_dir = cfg.loras_dir()
+    let items: Vec<blood3d_rocm.LoraInfo> = Vec.new<blood3d_rocm.LoraInfo>()
+    if (try std.sys.Fs.list(loras_dir)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let name = entries[i].name
+            if !name.ends_with(".safetensors") { continue }
+            let full = "${loras_dir}/${name}"
+            let meta = blood3d_rocm.inspect_safetensors_lora(full)
+            let sz: u64 = if (try std.sys.Fs.open(full, std.sys.OpenHow.Read)) is .Ok(fd) {
+                let s = std.sys.Fs.size(fd) ?? 0u64
+                std.sys.Fs.close_quiet(move fd)
+                s
+            } else { 0u64 }
+            let keep = if q.is_empty() {
+                true
+            } else {
+                let matched = ascii_lower(name).contains(q)
+                    || ascii_lower(meta.base_model ?? "").contains(q)
+                if !matched {
+                    for ti in 0..meta.trigger_words.len() {
+                        if ascii_lower(meta.trigger_words[ti]).contains(q) {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                matched
+            }
+            if keep {
+                items.push(blood3d_rocm.LoraInfo {
+                    name: name.clone(),
+                    size_bytes: sz,
+                    size_human: blood3d_rocm.human_size(sz),
+                    meta: move meta,
+                })
+            }
+        }
+    }
+    "{\"loras_dir\":${std.json.encode(loras_dir)},\"count\":${items.len()},\"loras\":${std.json.encode(items)}}"
+}
+
+fn list_safetensors_dir(comfy_dir: str, sub: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if (try std.sys.Fs.list("${comfy_dir}/models/${sub}")) is .Ok(es) {
+        for i in 0..es.len() {
+            if es[i].name.ends_with(".safetensors") {
+                out.push(es[i].name.clone())
+            }
+        }
+    }
+    move out
+}
+
+fn handle_list_models(cfg: blood3d_core.StudioConfig) -> str needs { std.sys.Fs } {
+    let diff = list_safetensors_dir(cfg.comfy_dir, "diffusion_models")
+    let ckpt = list_safetensors_dir(cfg.comfy_dir, "checkpoints")
+    let te = list_safetensors_dir(cfg.comfy_dir, "text_encoders")
+    let vae = list_safetensors_dir(cfg.comfy_dir, "vae")
+    let presets = blood3d_core.all_quality_presets()
+    "{\"diffusion_models\":${std.json.encode(diff)},\"checkpoints\":${std.json.encode(ckpt)},\"text_encoders\":${std.json.encode(te)},\"vaes\":${std.json.encode(vae)},\"presets_3d\":${std.json.encode(presets)}}"
+}
+
+fn handle_generate_image(cfg: blood3d_core.StudioConfig, args: std.json.Value) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client
+} fails { blood3d_core.ClientErr } {
+    let prompt = (get_str_opt(args, "prompt") ?? "").trim()
+    if prompt.is_empty() { fail blood3d_core.ClientErr { message: "prompt is required" } }
+    let p = blood3d_core.Gen2DParams { prompt: move prompt }
+    if get_str_opt(args, "preset") is .Some(pid) {
+        blood3d_core.apply_preset_2d(mut p, pid)
+    }
+    if get_str_opt(args, "negative_prompt") is .Some(v) { p.negative_prompt = move v }
+    if get_str_opt(args, "model") is .Some(v) { p.unet_name = move v; p.backend = "diffusion_unet" }
+    if get_str_opt(args, "checkpoint") is .Some(v) { p.checkpoint_name = move v; p.backend = "checkpoint"; p.use_aura_shift = false }
+    if get_u64_opt(args, "width") is .Some(v) { p.width = v }
+    if get_u64_opt(args, "height") is .Some(v) { p.height = v }
+    if get_u64_opt(args, "steps") is .Some(v) { p.steps = v }
+    if get_f64_opt(args, "cfg") is .Some(v) { p.cfg = v }
+    if get_str_opt(args, "sampler_name") is .Some(v) { p.sampler_name = move v }
+    if get_str_opt(args, "scheduler") is .Some(v) { p.scheduler = move v }
+    if get_f64_opt(args, "shift") is .Some(v) { p.shift = v }
+    if get_f64_opt(args, "denoise") is .Some(v) { p.denoise = v }
+    if get_u64_opt(args, "batch_size") is .Some(v) { p.batch_size = v }
+    if get_str_opt(args, "filename_prefix") is .Some(v) { p.filename_prefix = move v }
+    let seed = blood3d_core.resolve_seed(get_i64_opt(args, "seed"), std.sys.Clock.now())
+
+    blood3d_core.ensure_comfyui_ready(cfg)?
+    let uploaded: Option<str> = .None
+    if get_str_opt(args, "init_image_path") is .Some(ip) {
+        if !ip.trim().is_empty() {
+            let raw = try { std.sys.Fs.read(ip)? } catch { _ => fail blood3d_core.ClientErr { message: "Cannot read init_image_path" } }
+            uploaded = .Some(blood3d_core.comfy_upload_image_bytes(cfg, "init_${seed}.png", raw)?)
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    let wf = blood3d_core.build_2d_workflow_json(p, uploaded, seed)
+    let out_path = blood3d_core.run_comfy_image_step(cfg, wf, 180u64)?
+    let dt = ((std.sys.Clock.now() - t0).to_f64() / 1.0e9)
+    let dt_r = std.f64.floor(dt * 100.0 + 0.5) / 100.0
+    "{\"ok\":true,\"image_path\":${std.json.encode(out_path)},\"seed\":${seed},\"elapsed_s\":${dt_r}}"
+}
+
+fn build_3d_req_from_args(mode: str, args: std.json.Value) -> blood3d_core.Gen3DRequest {
+    let r = blood3d_core.Gen3DRequest {
+        mode: mode.clone(),
+        prompt: get_str_opt(args, "prompt") ?? "",
+        image_path: get_str_opt(args, "image_path"),
+        reference_paths: parse_str_list_opt(args, "reference_paths") ?? [],
+        sheet_path: get_str_opt(args, "sheet_path"),
+        sheet_order: parse_str_list_opt(args, "sheet_order"),
+        engine: get_str_opt(args, "engine") ?? (if mode == "multiview" { "pixal3d_multiview" } else { "pixal3d" }),
+        precision: get_str_opt(args, "precision") ?? "auto",
+        quality: get_str_opt(args, "quality") ?? "studio_aaa",
+        target_tris: get_u64_opt(args, "target_tris"),
+        texture_size: get_u64_opt(args, "texture_size"),
+        texturer: get_str_opt(args, "texturer"),
+        clean_3d_preprocess: get_bool_opt(args, "clean_3d_preprocess"),
+        infer_multiview: get_bool_opt(args, "infer_multiview"),
+        rig_pose: get_str_opt(args, "rig_pose") ?? "t_pose",
+        seed: get_i64_opt(args, "seed"),
+        name: get_str_opt(args, "name"),
+        remove_bg: get_bool_opt(args, "remove_bg") ?? true,
+        wait: get_bool_opt(args, "wait") ?? true,
+    }
+    if mode == "multiview" {
+        let vm: Map<str, str> = Map.new<str, str>()
+        let ks: [str; 4] = ["front", "left", "back", "right"]
+        for i in 0..4u64 {
+            if get_str_opt(args, ks[i]) is .Some(vp) {
+                vm.insert(ks[i].clone(), move vp)
+            }
+        }
+        if vm.len() > 0u64 {
+            r.views = .Some(move vm)
+        }
+    }
+    move r
+}
+
+fn handle_pbr_material(cfg: blood3d_core.StudioConfig, args: std.json.Value) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client
+} fails { blood3d_core.ClientErr } {
+    let mode = get_str_opt(args, "mode") ?? "text2mat"
+    let prompt = get_str_opt(args, "prompt") ?? ""
+    let w = get_u64_opt(args, "width") ?? 1024u64
+    let h = get_u64_opt(args, "height") ?? 1024u64
+    let steps = get_u64_opt(args, "steps") ?? 8u64
+    let seamless = get_bool_opt(args, "seamless") ?? true
+    let seed = blood3d_core.resolve_seed(get_i64_opt(args, "seed"), std.sys.Clock.now())
+    let slug = blood3d_core.slugify(get_str_opt(args, "name") ?? (if !prompt.is_empty() { prompt.clone() } else { "material" }))
+    let prefix = "materials/${slug}_${seed % 1000000u64}/${slug}"
+
+    blood3d_core.ensure_comfyui_ready(cfg)?
+    let _ = blood3d_core.comfy_free_vram(cfg)
+    let t0 = std.sys.Clock.now()
+
+    let img_fname = if mode == "text2mat" {
+        let src_wf = blood3d_core.build_tatami_source_workflow_json(prompt, w, h, steps, seamless, seed, prefix)
+        let src_path = blood3d_core.run_comfy_image_step(cfg, src_wf, 180u64)?
+        let raw = try { std.sys.Fs.read(src_path)? } catch { _ => fail blood3d_core.ClientErr { message: "read tatami source failed" } }
+        let up = blood3d_core.comfy_upload_image_bytes(cfg, "mat_${slug}_${seed}.png", raw)?
+        let _ = blood3d_core.comfy_free_vram(cfg)
+        move up
+    } else {
+        let .Some(ip) = get_str_opt(args, "image_path") else {
+            fail blood3d_core.ClientErr { message: "image_path required for img2mat" }
+        }
+        let raw = try { std.sys.Fs.read(ip)? } catch { _ => fail blood3d_core.ClientErr { message: "read image_path failed" } }
+        blood3d_core.comfy_upload_image_bytes(cfg, "mat_${slug}_${seed}.png", raw)?
+    }
+
+    let fast_wf = blood3d_core.build_tatami_fast_pbr_workflow_json(img_fname, seamless, prefix)
+    let pid = blood3d_core.comfy_submit_prompt(cfg, fast_wf, "blood3d-tatami")?
+    let entry = blood3d_core.comfy_wait_history(cfg, pid, 240u64)?
+    let _ = blood3d_core.comfy_free_vram(cfg)
+
+    let maps: Map<str, str> = Map.new<str, str>()
+    let node_labels: [(str, str); 5] = [
+        ("10", "basecolor"), ("11", "normal"), ("12", "height"), ("13", "roughness"), ("14", "ao")
+    ]
+    if entry.get_view("outputs") is .Some(outs) {
+        for i in 0..5u64 {
+            let nid = node_labels[i].0
+            let lbl = node_labels[i].1
+            if outs.get_view(nid) is .Some(no) {
+                if no.get_view("images") is .Some(imgs) {
+                    if imgs.at_view(0u64) is .Some(im0) {
+                        let fname = if im0.get_view("filename") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        let sub = if im0.get_view("subfolder") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        if !fname.is_empty() {
+                            let full = if sub.is_empty() { "${cfg.output_dir()}/${fname}" } else { "${cfg.output_dir()}/${sub}/${fname}" }
+                            maps.insert(lbl.clone(), move full)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dt = std.f64.floor(((std.sys.Clock.now() - t0).to_f64() / 1.0e9) * 100.0 + 0.5) / 100.0
+    "{\"ok\":true,\"name\":${std.json.encode(slug)},\"elapsed_s\":${dt},\"seamless\":${seamless},\"maps\":${std.json.encode(maps)}}"
+}
+
+fn dispatch_tool(cfg: blood3d_core.StudioConfig, name: str, args: std.json.Value) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    http.Client, blood3d_core.OnnxBridge, blood3d_rocm.HipKernels, blood3d_rocm.SysBridge
+} fails { blood3d_core.ClientErr } {
+    if name == "comfy_status" {
+        return handle_comfy_status(cfg)
+    }
+    if name == "list_models" {
+        return handle_list_models(cfg)
+    }
+    if name == "list_loras" {
+        return handle_list_loras(cfg, args)
+    }
+    if name == "generate_image" {
+        return handle_generate_image(cfg, args)?
+    }
+    if name == "free_vram" {
+        let ok = blood3d_core.comfy_free_vram(cfg)
+        let _ = blood3d_rocm.SysBridge.trim_heap()
+        return "{\"ok\":${ok}}"
+    }
+    if name == "toggle_qwen" {
+        let act = get_str_opt(args, "action") ?? "stop"
+        let mapped = if act == "on" { "start" } else if act == "off" { "stop" } else { act.clone() }
+        let (rc, out) = blood3d_core.run_systemctl(mapped, "localamd-llm.service")
+        return "{\"ok\":${rc == 0},\"action\":${std.json.encode(mapped)},\"detail\":${std.json.encode(out)}}"
+    }
+    if name == "generate_pbr_material" {
+        return handle_pbr_material(cfg, args)?
+    }
+    if name == "list_pbr_materials" {
+        let mat_root = "${cfg.output_dir()}/materials"
+        let names: Vec<str> = Vec.new<str>()
+        if (try std.sys.Fs.list(mat_root)) is .Ok(es) {
+            for i in 0..es.len() { names.push("${mat_root}/${es[i].name}") }
+        }
+        return "{\"materials\":${std.json.encode(names)}}"
+    }
+    if name == "comfy3d" || name == "img_to_3d" || name == "text_to_3d" || name == "multiview_to_3d" {
+        let mode = if name == "comfy3d" { "auto" } else if name == "img_to_3d" { "img23d" } else if name == "text_to_3d" { "text23d" } else { "multiview" }
+        let req = build_3d_req_from_args(mode, args)
+        let res = blood3d_core.execute_3d_pipeline(cfg, req)?
+        return std.json.encode(res)
+    }
+    fail blood3d_core.ClientErr { message: "Unknown tool: ${name}" }
+}
+
+fn handle_rpc_line(cfg: blood3d_core.StudioConfig, line: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    http.Client, blood3d_core.OnnxBridge, blood3d_rocm.HipKernels, blood3d_rocm.SysBridge
+} {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let req_res = try std.json.decode<std.json.Value>(trimmed)
+    let .Ok(req) = move req_res else {
+        return .Some(json_err("null", -32700i64, "Parse error"))
+    }
+
+    let method = if req.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    let has_id = req.get_view("id").is_some()
+    let id_json = if req.get_view("id") is .Some(iv) { std.json.encode(iv.to_owned()) } else { "null" }
+
+    if !has_id {
+        // Notification (e.g. notifications/initialized) -> no response
+        return .None
+    }
+    if method == "initialize" {
+        let res = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"blood3d-mcp","version":"1.0.0"}}"#
+        return .Some(json_ok(id_json, res))
+    }
+    if method == "ping" {
+        return .Some(json_ok(id_json, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(json_ok(id_json, "{\"tools\":${tool_definitions_json()}}"))
+    }
+    if method == "tools/call" {
+        let params = if req.get_view("params") is .Some(pv) { pv.to_owned() } else { std.json.Value.Null }
+        let tname = get_str_opt(params, "name") ?? ""
+        let targs = if params.get_view("arguments") is .Some(av) { av.to_owned() } else { std.json.Value.Null }
+        let call_res = try dispatch_tool(cfg, tname, targs)
+        match move call_res {
+            .Ok(payload) => {
+                let res = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(payload)}}],\"isError\":false}"
+                return .Some(json_ok(id_json, res))
+            }
+            .Err(e) => {
+                let res = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(e.message)}}],\"isError\":true}"
+                return .Some(json_ok(id_json, res))
+            }
+        }
+    }
+    .Some(json_err(id_json, -32601i64, "Method not found: ${method}"))
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Live,
+        blood3d_core.OnnxBridge,
+        blood3d_rocm.HipKernels,
+        blood3d_rocm.SysBridge,
+    } {
+        let cfg = blood3d_core.StudioConfig.from_env()
+        let buf = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            chunk.clear()
+            let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { _ => 0u64 }
+            if n == 0u64 {
+                if !buf.is_empty() {
+                    let s = std.text.from_utf8_lossy(buf)
+                    if handle_rpc_line(cfg, s) is .Some(resp) {
+                        write_line_stdout(resp)
+                    }
+                }
+                break
+            }
+            buf.push_bytes(chunk)
+            // Drain all complete newline-delimited JSON-RPC lines
+            loop {
+                let pos = std.bytes.find_byte(buf, 0u64, buf.len(), 10u8)
+                if pos >= buf.len() { break }
+                let line = std.text.from_utf8_lossy(buf.view_range(0u64, pos))
+                buf.consume(pos + 1u64)
+                if handle_rpc_line(cfg, line) is .Some(resp) {
+                    write_line_stdout(resp)
+                }
+            }
+        }
+        0u8
+    }
+}

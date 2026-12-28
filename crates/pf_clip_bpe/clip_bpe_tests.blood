@@ -1,0 +1,128 @@
+namespace pf_clip_bpe
+
+test "byte encoder builds 256 unique entries" {
+    let enc: Vec<str> = build_byte_encoder()
+    assert enc.len() == 256u64
+    assert enc[33u64] == "!"
+    assert enc[65u64] == "A"
+    assert enc[97u64] == "a"
+    assert enc[32u64] != " "
+}
+
+test "prompt attention weights parse parens, explicit weights, nesting, and escapes" {
+    let spans: Vec<WeightedSpan> = parse_prompt_weights(r"masterpiece, (cute fox girl:1.3), ((neon)), \(escaped\)")
+    assert spans.len() >= 5u64
+    let found_fox: bool = false
+    let found_neon: bool = false
+    let found_esc: bool = false
+    for i in 0u64..spans.len() {
+        if spans[i].text.contains("cute fox girl") {
+            let diff: f32 = spans[i].weight - 1.3f32
+            assert diff > -0.001f32 && diff < 0.001f32
+            found_fox = true
+        }
+        if spans[i].text.contains("neon") {
+            let diff: f32 = spans[i].weight - 1.21f32
+            assert diff > -0.001f32 && diff < 0.001f32
+            found_neon = true
+        }
+        if spans[i].text.contains("(escaped)") {
+            let diff: f32 = spans[i].weight - 1.0f32
+            assert diff > -0.001f32 && diff < 0.001f32
+            found_esc = true
+        }
+    }
+    assert found_fox
+    assert found_neon
+    assert found_esc
+}
+
+test "pretokenizer matches CLIP contraction, digit, and punctuation rules" {
+    let c: str = clip_clean_and_lower("Don't stop, 2026! [blurry], (escaped), blue_eyes")
+    let w: Vec<str> = clip_pretokenize(c)
+    assert w[0u64] == "don"
+    assert w[1u64] == "'t"
+    assert w[2u64] == "stop"
+    assert w[3u64] == ","
+    assert w[4u64] == "2"
+    assert w[5u64] == "0"
+    assert w[6u64] == "2"
+    assert w[7u64] == "6"
+    assert w[8u64] == "!"
+}
+
+test "real 49408-token ComfyUI CLIP vocab matches Python SDTokenizer and SDXLClipGTokenizer 100%" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists("/tmp/pf_tok_test/vocab.json") ?? false) {
+            return
+        }
+        let tok: ClipBpeTokenizer = load_from_dir("/tmp/pf_tok_test")?
+        assert tok.encoder.len() == 49408u64
+        assert tok.bpe_ranks.len() == 48894u64
+
+        // Test 1: masterpiece, best quality, (cute fox girl:1.3), [blurry], \(escaped\), 1girl, blue_eyes
+        let enc1: DualClipEncoded = encode_dual_clip_pair(
+            mut tok,
+            "",
+            r"masterpiece, best quality, (cute fox girl:1.3), [blurry], \(escaped\), 1girl, blue_eyes",
+        )
+        assert enc1.num_chunks == 1u64
+        assert enc1.ctx_len == 77i32
+        assert enc1.has_weights
+        assert enc1.eos_uncond == 1i32
+        assert enc1.eos_cond == 22i32
+
+        // Exact token IDs verified against ComfyUI Python SDTokenizer / SDXLClipGTokenizer:
+        let expected_cond: Vec<i32> = [
+            49406i32, 12066i32, 267i32, 949i32, 3027i32, 267i32,
+            2242i32, 3240i32, 1611i32, 267i32, 314i32, 21977i32,
+            34067i32, 263i32, 18707i32, 2361i32, 272i32, 1611i32,
+            267i32, 1746i32, 318i32, 3095i32, 49407i32,
+        ]
+        for i in 0u64..expected_cond.len() {
+            assert enc1.ids_l[77u64 + i] == expected_cond[i]
+            assert enc1.ids_g[77u64 + i] == expected_cond[i]
+        }
+        // Check padding difference: CLIP-L pads with 49407, OpenCLIP-G pads with 0!
+        assert enc1.ids_l[77u64 + 23u64] == 49407i32
+        assert enc1.ids_g[77u64 + 23u64] == 0i32
+        assert enc1.ids_l[153u64] == 49407i32
+        assert enc1.ids_g[153u64] == 0i32
+
+        // Check weights on (cute fox girl:1.3) at positions 6, 7, 8
+        let d6: f32 = enc1.weights_l[77u64 + 6u64] - 1.3f32
+        assert d6 > -0.001f32 && d6 < 0.001f32
+        let d8: f32 = enc1.weights_g[77u64 + 8u64] - 1.3f32
+        assert d8 > -0.001f32 && d8 < 0.001f32
+
+        // Test 2: don't stop, 2026! (glowing eyes:1.25), ((neon))
+        let enc2: DualClipEncoded = encode_dual_clip_pair(
+            mut tok,
+            "",
+            "don't stop, 2026! (glowing eyes:1.25), ((neon))",
+        )
+        let exp2: Vec<i32> = [
+            49406i32, 847i32, 713i32, 1691i32, 267i32,
+            273i32, 271i32, 273i32, 277i32, 256i32,
+            18437i32, 3095i32, 267i32, 13919i32, 49407i32,
+        ]
+        for i in 0u64..exp2.len() {
+            assert enc2.ids_l[77u64 + i] == exp2[i]
+            assert enc2.ids_g[77u64 + i] == exp2[i]
+        }
+        let d_neon: f32 = enc2.weights_l[77u64 + 13u64] - 1.21f32
+        assert d_neon > -0.001f32 && d_neon < 0.001f32
+
+        // Test 3: Multi-chunk (>75 tokens) aligns both uncond and cond to 2 chunks (ctx_len=154)!
+        let long_p: str = "masterpiece, best quality, very aesthetic, absurdres, detailed background, cinematic lighting, soft shadows, glowing eyes, long flowing hair, ornate armor, fantasy castle, starry night sky, crescent moon, floating lanterns, cherry blossoms, wind blowing, dramatic pose, dynamic angle, high contrast, rich colors, intricate embroidery, silk ribbons, golden trim, sapphire pendant, crystal sword, ancient ruins, misty forest, waterfall, fireflies, magical aura, shimmering dust, reflections, painterly brushwork, fine lineart, expressive face, gentle smile, warm atmosphere, depth of field, bokeh lights, ultra high resolution, studio quality, sharp focus"
+        let enc3: DualClipEncoded = encode_dual_clip_pair(mut tok, "worst quality, lowres", long_p)
+        assert enc3.num_chunks == 2u64
+        assert enc3.ctx_len == 154i32
+        assert enc3.ids_l.len() == 308u64
+        assert enc3.ids_g.len() == 308u64
+        assert enc3.ids_l[0u64] == 49406i32
+        assert enc3.ids_l[77u64] == 49406i32 // uncond chunk 1 empty SOT
+        assert enc3.ids_l[154u64] == 49406i32 // cond chunk 0 SOT
+        assert enc3.ids_l[231u64] == 49406i32 // cond chunk 1 SOT
+    }
+}

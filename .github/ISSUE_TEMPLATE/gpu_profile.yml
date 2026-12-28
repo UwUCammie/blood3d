@@ -1,0 +1,41 @@
+name: Add GPU Hardware Optimization Profile
+description: Contribute auto-detected hardware optimizations for a new AMD or NVIDIA GPU architecture.
+labels: ["gpu-profile", "performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Add a Pure-Blood `GpuOptimizationProfile` in `crates/pf_cuda/profiles.blood` (plus optional native device kernels) so Blood3D auto-detects and auto-applies optimal settings for your GPU.
+        **Remember:** Search existing issues first and post a `Claiming this issue` comment before coding!
+  - type: input
+    id: gpu_model
+    attributes:
+      label: Target GPU Model & Architecture Tag
+      placeholder: "e.g., AMD Radeon RX 9070 XT (gfx1201 / RDNA 4) or NVIDIA RTX 5090 (sm_120)"
+    validations:
+      required: true
+  - type: input
+    id: vram_gb
+    attributes:
+      label: GPU VRAM Capacity (GB)
+      placeholder: "e.g., 16 GB, 20 GB, 24 GB, 32 GB"
+    validations:
+      required: true
+  - type: textarea
+    id: optimizations
+    attributes:
+      label: Planned Hardware Optimizations
+      description: Wave size, matrix core intrinsics (WMMA/MFMA/MMA), attention kernel, FBCache thresholds, Dual-Res MR cap, and VRAM headroom strategy.
+    validations:
+      required: true
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: Requirements
+      options:
+        - label: Profile will auto-register in `crates/pf_cuda/profiles.blood` and auto-apply via `detect_gpu_profile()`.
+          required: true
+        - label: Implementation is 100% Pure Blood (plus native device ISA kernels only — zero Python/shims).
+          required: true
+        - label: Will preserve >= 3 GB desktop VRAM headroom and maintain zero visual quality degradation.
+          required: true

@@ -1,0 +1,138 @@
+namespace blood_ultratex
+
+// 100% Pure-Blood Self-Contained Binary glTF 2.0 (.glb) PBR Mesh Writer!
+// Embeds POSITION, NORMAL, TEXCOORD_0, U32 INDICES, 4K sRGB baseColorTexture PNG,
+// and 4K metallicRoughnessTexture PNG (glTF 2.0 spec: G=roughness, B=metallic) with
+// baseColorFactor=[1,1,1,1], roughnessFactor=1.0, metallicFactor=1.0!
+// ZERO Python, ZERO trimesh!
+
+pub fn encode_rgb_png_bytes(rgb: [u8], w: i32, h: i32) -> Vec<u8> fails { UltraTexError } {
+    let n = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        rgba.push(rgb[i * 3u64 + 0u64])
+        rgba.push(rgb[i * 3u64 + 1u64])
+        rgba.push(rgb[i * 3u64 + 2u64])
+        rgba.push(255u8)
+    }
+    let im = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move rgba }
+    try { image.png_encode(im)? } catch { _ => fail .Image("png_encode failed") }
+}
+
+priv fn push_pad4_zero(mut b: std.bytes.Bytes) {
+    while (b.len() % 4u64) != 0u64 { b.push_byte(0u8) }
+}
+
+/// Writes a complete, spec-compliant Binary glTF 2.0 `.glb` file with embedded 4K PBR textures!
+pub fn write_pbr_glb(
+    out_glb_path: str,
+    mesh: view TexturedMesh,
+    albedo_rgb_u8: [u8],
+    mr_rgb_u8: [u8], // glTF metallicRoughness: G=roughness, B=metallic (UltraTex MR already matches!)
+    tex_res: i32,
+) needs { std.sys.Fs } fails { UltraTexError } {
+    let n_verts = mesh.verts.len() / 3u64
+    let n_indices = mesh.faces.len()
+    if n_verts == 0u64 || n_indices == 0u64 { fail .InvalidConfig("cannot write empty mesh to GLB") }
+
+    // Compute exact POSITION min/max for glTF 2.0 accessor spec
+    let mnx = mesh.verts[0u64]; let mny = mesh.verts[1u64]; let mnz = mesh.verts[2u64]
+    let mxx = mnx; let mxy = mny; let mxz = mnz
+    for i in 1u64..n_verts {
+        let x = mesh.verts[i * 3u64 + 0u64]
+        let y = mesh.verts[i * 3u64 + 1u64]
+        let z = mesh.verts[i * 3u64 + 2u64]
+        if x < mnx { mnx = x }; if y < mny { mny = y }; if z < mnz { mnz = z }
+        if x > mxx { mxx = x }; if y > mxy { mxy = y }; if z > mxz { mxz = z }
+    }
+
+    // Encode both 4K PBR textures as lossless PNGs
+    let alb_png = encode_rgb_png_bytes(albedo_rgb_u8, tex_res, tex_res)?
+    // Ensure glTF MR PNG has R=255 (unused/AO=1), G=roughness, B=metallic!
+    let n_px = tex_res.to_u64() * tex_res.to_u64()
+    let mr_fixed: Vec<u8> = Vec.with_capacity(n_px * 3u64)
+    for i in 0u64..n_px {
+        mr_fixed.push(255u8)
+        mr_fixed.push(mr_rgb_u8[i * 3u64 + 1u64])
+        mr_fixed.push(mr_rgb_u8[i * 3u64 + 2u64])
+    }
+    let mr_png = encode_rgb_png_bytes(mr_fixed.view_of(), tex_res, tex_res)?
+
+    // Pack BIN chunk (4-byte aligned bufferViews!)
+    let bin = std.bytes.Bytes.with_capacity(n_verts * 32u64 + n_indices * 4u64 + alb_png.len() + mr_png.len() + 64u64)
+
+    let pos_off = bin.len()
+    for i in 0u64..mesh.verts.len() { bin.push_u32_le(std.f32.to_bits(mesh.verts[i])) }
+    let pos_len = bin.len() - pos_off
+    push_pad4_zero(mut bin)
+
+    let nrm_off = bin.len()
+    for i in 0u64..mesh.normals.len() { bin.push_u32_le(std.f32.to_bits(mesh.normals[i])) }
+    let nrm_len = bin.len() - nrm_off
+    push_pad4_zero(mut bin)
+
+    let uv_off = bin.len()
+    for i in 0u64..mesh.uvs.len() { bin.push_u32_le(std.f32.to_bits(mesh.uvs[i])) }
+    let uv_len = bin.len() - uv_off
+    push_pad4_zero(mut bin)
+
+    let idx_off = bin.len()
+    for i in 0u64..n_indices { bin.push_u32_le(mesh.faces[i].to_u32()) }
+    let idx_len = bin.len() - idx_off
+    push_pad4_zero(mut bin)
+
+    let alb_off = bin.len()
+    bin.push_bytes(alb_png.view_of())
+    let alb_len = alb_png.len()
+    push_pad4_zero(mut bin)
+
+    let mr_off = bin.len()
+    bin.push_bytes(mr_png.view_of())
+    let mr_len = mr_png.len()
+    push_pad4_zero(mut bin)
+
+    let total_bin = bin.len()
+
+    // Build exact glTF 2.0 JSON chunk
+    let js = std.bytes.Bytes.with_capacity(4096u64)
+    js.push_str("{")
+    js.push_str(r#""asset":{"version":"2.0","generator":"Blood3D Pure-Blood ROCm Engine"},"#)
+    js.push_str(r#""scene":0,"scenes":[{"nodes":[0]}],"#)
+    js.push_str(r#""nodes":[{"name":"Blood3D_Character","mesh":0}],"#)
+    js.push_str(r#""meshes":[{"name":"Blood3D_Mesh","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0,"mode":4}]}],"#)
+    js.push_str(r#""materials":[{"name":"Blood3D_PBR","pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":1.0,"roughnessFactor":1.0,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}},"doubleSided":false}],"#)
+    js.push_str(r#""samplers":[{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}],"#)
+    js.push_str(r#""textures":[{"sampler":0,"source":0},{"sampler":0,"source":1}],"#)
+    js.push_str(r#""images":[{"bufferView":4,"mimeType":"image/png","name":"base_color"},{"bufferView":5,"mimeType":"image/png","name":"metallic_roughness"}],"#)
+    js.push_str("\"buffers\":[{\"byteLength\":${total_bin}}],")
+    js.push_str("\"bufferViews\":[")
+    js.push_str("{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len},\"target\":34962},")
+    js.push_str("{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len},\"target\":34962},")
+    js.push_str("{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len},\"target\":34962},")
+    js.push_str("{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len},\"target\":34963},")
+    js.push_str("{\"buffer\":0,\"byteOffset\":${alb_off},\"byteLength\":${alb_len}},")
+    js.push_str("{\"buffer\":0,\"byteOffset\":${mr_off},\"byteLength\":${mr_len}}")
+    js.push_str("],")
+    js.push_str("\"accessors\":[")
+    js.push_str("{\"bufferView\":0,\"componentType\":5126,\"count\":${n_verts},\"type\":\"VEC3\",\"min\":[${mnx},${mny},${mnz}],\"max\":[${mxx},${mxy},${mxz}]},")
+    js.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":${n_verts},\"type\":\"VEC3\"},")
+    js.push_str("{\"bufferView\":2,\"componentType\":5126,\"count\":${n_verts},\"type\":\"VEC2\"},")
+    js.push_str("{\"bufferView\":3,\"componentType\":5125,\"count\":${n_indices},\"type\":\"SCALAR\"}")
+    js.push_str("]}")
+    while (js.len() % 4u64) != 0u64 { js.push_byte(32u8) } // 0x20 space padding
+
+    let total_glb = 12u64 + 8u64 + js.len() + 8u64 + total_bin
+    let glb = std.bytes.Bytes.with_capacity(total_glb)
+    glb.push_u32_le(0x46546C67u32) // "glTF"
+    glb.push_u32_le(2u32)          // version 2
+    glb.push_u32_le(total_glb.to_u32())
+    glb.push_u32_le(js.len().to_u32())
+    glb.push_u32_le(0x4E4F534Au32) // "JSON"
+    glb.push_bytes(js)
+    glb.push_u32_le(total_bin.to_u32())
+    glb.push_u32_le(0x004E4942u32) // "BIN\0"
+    glb.push_bytes(bin)
+
+    let out_vec = std.bytes.Bytes.into_vec(move glb)
+    try { std.sys.Fs.write(out_glb_path, out_vec)? } catch { std.sys.IoError { .. } => fail .Io("failed writing GLB: ${out_glb_path}") }
+}

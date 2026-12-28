@@ -1,0 +1,7 @@
+Package {
+    name: "blood3d_rig"
+    src: "src"
+    deps: [
+        Dep { name: "blood3d_rocm", source: .Path { path: "../blood3d_rocm" }, allow_ffi: true }
+    ]
+}

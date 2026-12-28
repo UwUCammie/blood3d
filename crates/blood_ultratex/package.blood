@@ -1,0 +1,15 @@
+Package {
+    name: "blood_ultratex"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "pf_cuda", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_kernels", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_safetensors", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_vae_next", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "pf_flux2", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "blood3d_rocm", allow_ffi: true, caps: [.Fs] }
+        Dep { name: "blood_vision", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "blood_pixal3d", allow_ffi: true, caps: [.Fs, .Clock] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

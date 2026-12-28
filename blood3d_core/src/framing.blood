@@ -1,0 +1,666 @@
+namespace blood3d_core
+
+// Pure Blood Image Analysis, ONNX YOLO Subject Framing, Turnaround Sheet Splitting,
+// and Adaptive HD Face Crop + Cosine-Feathered Oval Mask Generation.
+// Replaces Python auto_face_framing.py + server.py sheet splitter (0 MB VRAM, zero Python!).
+
+pub shareable extern service OnnxBridge {
+    fn detect_top_box(
+        model_path: std.ffi.CStr,
+        @ptr rgb: [u8],
+        w: i32,
+        h: i32,
+        input_size: i32,
+        conf_thresh: f32,
+        @ptr mut out_box5: [f32],
+    ) -> i32 = "blood_onnx_detect_top_box"
+}
+
+@derive(std.Show)
+pub struct FramingError {
+    pub message: str
+}
+
+pub struct RgbImage {
+    pub w: u32
+    pub h: u32
+    pub rgb: Vec<u8>   // w * h * 3
+    pub has_alpha_cutout: bool
+}
+
+fn decode_image_rgba(bytes: [u8]) -> image.Image fails { FramingError } {
+    try {
+        image.decode(bytes, image.Caps {})?
+    } catch {
+        _ => fail FramingError { message: "Failed to decode input image (PNG/JPEG)" }
+    }
+}
+
+/// Alpha-composite RGBA8 over solid white -> contiguous RGB8 buffer.
+pub fn decode_to_white_rgb(bytes: [u8]) -> RgbImage fails { FramingError } {
+    let im = decode_image_rgba(bytes)?
+    let n_px = im.w.to_u64() * im.h.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(n_px * 3u64)
+    let trans_cnt: u64 = 0u64
+    for i in 0..n_px {
+        let r = im.pixels[i * 4u64].to_u32()
+        let g = im.pixels[i * 4u64 + 1u64].to_u32()
+        let b = im.pixels[i * 4u64 + 2u64].to_u32()
+        let a = im.pixels[i * 4u64 + 3u64].to_u32()
+        if a < 245u32 { trans_cnt = trans_cnt + 1u64 }
+        if a == 255u32 {
+            rgb.push(r.to_u8())
+            rgb.push(g.to_u8())
+            rgb.push(b.to_u8())
+        } else {
+            let inv = 255u32 - a
+            rgb.push(((r * a + 255u32 * inv + 127u32) / 255u32).to_u8())
+            rgb.push(((g * a + 255u32 * inv + 127u32) / 255u32).to_u8())
+            rgb.push(((b * a + 255u32 * inv + 127u32) / 255u32).to_u8())
+        }
+    }
+    let has_alpha_cutout = n_px > 0u64 && (trans_cnt.to_f64() / n_px.to_f64()) > 0.05
+    RgbImage { w: im.w, h: im.h, rgb: move rgb, has_alpha_cutout }
+}
+
+fn median_u8(mut vals: Vec<u8>) -> u8 {
+    if vals.is_empty() { return 255u8 }
+    vals.sort()
+    vals[vals.len() / 2u64]
+}
+
+fn border_bg_rgb(im: RgbImage) -> (f64, f64, f64) {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let rs: Vec<u8> = Vec.with_capacity<u8>((w + h) * 2u64)
+    let gs: Vec<u8> = Vec.with_capacity<u8>((w + h) * 2u64)
+    let bs: Vec<u8> = Vec.with_capacity<u8>((w + h) * 2u64)
+    for x in 0..w {
+        let p0 = x * 3u64
+        rs.push(im.rgb[p0]); gs.push(im.rgb[p0 + 1u64]); bs.push(im.rgb[p0 + 2u64])
+        let p1 = ((h - 1u64) * w + x) * 3u64
+        rs.push(im.rgb[p1]); gs.push(im.rgb[p1 + 1u64]); bs.push(im.rgb[p1 + 2u64])
+    }
+    for y in 0..h {
+        let p0 = (y * w) * 3u64
+        rs.push(im.rgb[p0]); gs.push(im.rgb[p0 + 1u64]); bs.push(im.rgb[p0 + 2u64])
+        let p1 = (y * w + (w - 1u64)) * 3u64
+        rs.push(im.rgb[p1]); gs.push(im.rgb[p1 + 1u64]); bs.push(im.rgb[p1 + 2u64])
+    }
+    (median_u8(mut rs).to_f64(), median_u8(mut gs).to_f64(), median_u8(mut bs).to_f64())
+}
+
+fn detect_natural_photo_bg(im: RgbImage) -> bool {
+    if im.has_alpha_cutout { return false }
+    let (br, bg, bb) = border_bg_rgb(im)
+    let total = im.w.to_u64() * im.h.to_u64()
+    let bg_cnt: u64 = 0u64
+    for i in 0..total {
+        let dr = std.f64.abs(im.rgb[i * 3u64].to_f64() - br)
+        let dg = std.f64.abs(im.rgb[i * 3u64 + 1u64].to_f64() - bg)
+        let db = std.f64.abs(im.rgb[i * 3u64 + 2u64].to_f64() - bb)
+        let mx = std.f64.max(dr, std.f64.max(dg, db))
+        if mx < 18.0 { bg_cnt = bg_cnt + 1u64 }
+    }
+    (bg_cnt.to_f64() / std.f64.max(1.0, total.to_f64())) < 0.22
+}
+
+fn foreground_bbox(im: RgbImage) -> (f64, f64, f64, f64) {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    if w < 2u64 || h < 2u64 { return (0.0, 0.0, 1.0, 1.0) }
+    // Estimate bg from 4 corners
+    let c0: u64 = 0u64
+    let c1: u64 = (w - 1u64) * 3u64
+    let c2: u64 = ((h - 1u64) * w) * 3u64
+    let c3: u64 = ((h - 1u64) * w + (w - 1u64)) * 3u64
+    let rs: Vec<u8> = [im.rgb[c0], im.rgb[c1], im.rgb[c2], im.rgb[c3]]
+    let gs: Vec<u8> = [im.rgb[c0 + 1u64], im.rgb[c1 + 1u64], im.rgb[c2 + 1u64], im.rgb[c3 + 1u64]]
+    let bs: Vec<u8> = [im.rgb[c0 + 2u64], im.rgb[c1 + 2u64], im.rgb[c2 + 2u64], im.rgb[c3 + 2u64]]
+    let br = median_u8(mut rs).to_f64()
+    let bg = median_u8(mut gs).to_f64()
+    let bb = median_u8(mut bs).to_f64()
+
+    let x0 = w
+    let y0 = h
+    let x1: u64 = 0u64
+    let y1: u64 = 0u64
+    let fg_rows: u64 = 0u64
+    for y in 0..h {
+        let row_fg = false
+        for x in 0..w {
+            let p = (y * w + x) * 3u64
+            let dr = std.f64.abs(im.rgb[p].to_f64() - br)
+            let dg = std.f64.abs(im.rgb[p + 1u64].to_f64() - bg)
+            let db = std.f64.abs(im.rgb[p + 2u64].to_f64() - bb)
+            if std.f64.max(dr, std.f64.max(dg, db)) > 14.0 {
+                row_fg = true
+                if x < x0 { x0 = x }
+                if x + 1u64 > x1 { x1 = x + 1u64 }
+            }
+        }
+        if row_fg {
+            fg_rows = fg_rows + 1u64
+            if y < y0 { y0 = y }
+            if y + 1u64 > y1 { y1 = y + 1u64 }
+        }
+    }
+    if fg_rows < 8u64 || x1 <= x0 + 8u64 || y1 <= y0 + 8u64 {
+        return (0.0, 0.0, 1.0, 1.0)
+    }
+    (x0.to_f64() / w.to_f64(), y0.to_f64() / h.to_f64(), x1.to_f64() / w.to_f64(), y1.to_f64() / h.to_f64())
+}
+
+pub fn compute_stage0_resolution(w: u32, h: u32, target_mp: f64) -> (u64, u64) {
+    let aspect = std.f64.clamp(w.to_f64() / std.f64.max(1.0, h.to_f64()), 0.55, 1.80)
+    let total_px = target_mp * 1048576.0
+    let raw_w = std.f64.sqrt(total_px * aspect)
+    let raw_h = raw_w / aspect
+    let ow = std.num.clamp(std.f64.floor(raw_w / 64.0 + 0.5).to_u64() * 64u64, 640u64, 1344u64)
+    let oh = std.num.clamp(std.f64.floor(raw_h / 64.0 + 0.5).to_u64() * 64u64, 640u64, 1344u64)
+    (ow, oh)
+}
+
+fn run_onnx_detector(model_path: str, im: RgbImage, conf_thresh: f32) -> Option<(f64, f64, f64, f64, f64)> needs { std.sys.Fs, OnnxBridge } {
+    if !(std.sys.Fs.exists(model_path) ?? false) {
+        return .None
+    }
+    provide { std.mem.Arena } {
+        let cpath_res = try std.ffi.CStr.from_str(model_path)
+        let .Ok(cpath) = cpath_res else { return .None }
+        let out: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let rc = OnnxBridge.detect_top_box(cpath, im.rgb, im.w.to_i32(), im.h.to_i32(), 640, conf_thresh, mut out)
+        if rc == 1 {
+            return .Some((out[0].to_f64(), out[1].to_f64(), out[2].to_f64(), out[3].to_f64(), out[4].to_f64()))
+        }
+        return .None
+    }
+}
+
+fn round3(x: f64) -> f64 {
+    std.f64.floor(x * 1000.0 + 0.5) / 1000.0
+}
+
+pub fn analyze_subject_for_3d(bytes: [u8], onnx_dir: str) -> SubjectAnalysis needs { std.sys.Fs, OnnxBridge } fails { FramingError } {
+    let im = decode_to_white_rgb(bytes)?
+    let w = im.w.to_f64()
+    let h = im.h.to_f64()
+    let (fg_x0, fg_y0, fg_x1, fg_y1) = foreground_bbox(im)
+    let fg_w_px = std.f64.max(16.0, (fg_x1 - fg_x0) * w)
+    let fg_h_px = std.f64.max(16.0, (fg_y1 - fg_y0) * h)
+    let fg_h_norm = std.f64.max(0.05, fg_y1 - fg_y0)
+    let fg_aspect = fg_w_px / fg_h_px
+    let (s0_w, s0_h) = compute_stage0_resolution(im.w, im.h, 0.75)
+
+    let af = run_onnx_detector("${onnx_dir}/anime_face_v1.4_s.onnx", im, 0.25f32)
+    let ah = run_onnx_detector("${onnx_dir}/anime_head_v1.4_s.onnx", im, 0.25f32)
+    let rh = run_onnx_detector("${onnx_dir}/real_head_v0_s_yv11.onnx", im, 0.25f32)
+
+    let af_conf = if af is .Some(t) { t.0 } else { 0.0 }
+    let ah_conf = if ah is .Some(t) { t.0 } else { 0.0 }
+    let rh_conf = if rh is .Some(t) { t.0 } else { 0.0 }
+
+    let has_front_face = (af_conf >= 0.45) || (rh_conf >= 0.62 && af_conf >= 0.28) || (rh_conf >= 0.72 && ah_conf < 0.35)
+
+    if !has_front_face {
+        let natural_photo = detect_natural_photo_bg(im)
+        let skip_s0 = natural_photo && ah_conf < 0.45
+        return SubjectAnalysis {
+            subject_kind: "prop",
+            enable_hd_face: false,
+            target_y: 0.0,
+            distance: 1.2,
+            fg_x0, fg_y0, fg_x1, fg_y1,
+            face_conf: round3(af_conf),
+            head_conf: round3(std.f64.max(ah_conf, rh_conf)),
+            face_h_rel: 0.0,
+            stage0_width: s0_w,
+            stage0_height: s0_h,
+            reason: if skip_s0 { "Real photo prop detected; skipping Stage 0" } else { "Prop asset detected (no character face)" },
+            is_real_photo: skip_s0,
+            should_run_stage0: !skip_s0,
+        }
+    }
+
+    let has_head = ah.is_some() || rh.is_some()
+    let hx0 = 0.0
+    let hy0 = 0.0
+    let hx1 = 0.0
+    let hy1 = 0.0
+    if ah is .Some(t) && ah_conf >= rh_conf {
+        hx0 = t.1; hy0 = t.2; hx1 = t.3; hy1 = t.4
+    } else if rh is .Some(t) {
+        hx0 = t.1; hy0 = t.2; hx1 = t.3; hy1 = t.4
+    } else if ah is .Some(t) {
+        hx0 = t.1; hy0 = t.2; hx1 = t.3; hy1 = t.4
+    }
+
+    let fx0 = 0.0
+    let fy0 = 0.0
+    let fx1 = 0.0
+    let fy1 = 0.0
+    if af is .Some(t) && af_conf >= 0.35 {
+        fx0 = t.1; fy0 = t.2; fx1 = t.3; fy1 = t.4
+    } else {
+        let hw = hx1 - hx0
+        let hh = hy1 - hy0
+        fx0 = hx0 + 0.14 * hw
+        fy0 = hy0 + 0.22 * hh
+        fx1 = hx1 - 0.14 * hw
+        fy1 = hy1 - 0.06 * hh
+    }
+
+    let face_cy = 0.5 * (fy0 + fy1)
+    let face_h_norm = std.f64.max(0.02, fy1 - fy0)
+    let face_h_rel = face_h_norm / fg_h_norm
+    let face_frac_top = std.f64.clamp((face_cy - fg_y0) / fg_h_norm, 0.05, 0.90)
+
+    let asp_c = std.f64.clamp(fg_aspect, 0.25, 1.25)
+    let y_scale = 1.0 / std.f64.sqrt(1.0 + 2.0 * asp_c * asp_c)
+    let target_y = round3(std.f64.clamp((0.5 - face_frac_top) * y_scale, -0.25, 0.42))
+
+    let head_h_rel = if has_head { (hy1 - hy0) / fg_h_norm } else { face_h_rel * 2.1 }
+    let desired_span_rel = std.f64.max(face_h_rel * 3.1, head_h_rel * 1.15)
+    let desired_span_3d = std.f64.min(0.88, desired_span_rel) * y_scale
+    let fov_tan = 0.31529878887898 // tan(17.5 deg)
+    let z_front = 0.22 * std.f64.min(1.0, fg_aspect) * y_scale
+    let distance = round3(std.f64.clamp(desired_span_3d / (2.0 * fov_tan) + z_front, 0.68, 1.55))
+
+    let kind = if face_h_rel >= 0.54 { "portrait" } else if face_h_rel >= 0.24 { "chibi" } else { "full_body" }
+    let enable_hd = face_h_rel < 0.54
+
+    SubjectAnalysis {
+        subject_kind: kind,
+        enable_hd_face: enable_hd,
+        target_y,
+        distance,
+        has_face_box: true,
+        face_x0: fx0, face_y0: fy0, face_x1: fx1, face_y1: fy1,
+        has_head_box: has_head,
+        head_x0: hx0, head_y0: hy0, head_x1: hx1, head_y1: hy1,
+        fg_x0, fg_y0, fg_x1, fg_y1,
+        face_conf: round3(af_conf),
+        head_conf: round3(std.f64.max(ah_conf, rh_conf)),
+        face_h_rel: round3(face_h_rel),
+        stage0_width: s0_w,
+        stage0_height: s0_h,
+        reason: "Blood ONNX classified ${kind} (face_conf=${round3(af_conf)}, face_h=${round3(face_h_rel)}, target_y=${target_y}, dist=${distance})",
+        is_real_photo: false,
+        should_run_stage0: true,
+    }
+}
+
+/// Build face-centered square head crop PNG and aligned 1024x1024 cosine-feathered oval mask PNG.
+pub fn make_adaptive_hd_face_assets(front_bytes: [u8], analysis: SubjectAnalysis) -> (Vec<u8>, Vec<u8>) fails { FramingError } {
+    let im = decode_to_white_rgb(front_bytes)?
+    let w = im.w.to_i64()
+    let h = im.h.to_i64()
+
+    let crop_side: i64 = 512i64
+    let src_x0: i64 = 0i64
+    let src_y0: i64 = 0i64
+    let rx = 0.25
+    let ry = 0.22
+    let mask_cx: f64 = 0.50
+    let mask_cy: f64 = 0.48
+
+    if analysis.has_face_box {
+        let fcx = 0.5 * (analysis.face_x0 + analysis.face_x1) * w.to_f64()
+        let fcy = 0.5 * (analysis.face_y0 + analysis.face_y1) * h.to_f64()
+        let fw = std.f64.max(16.0, (analysis.face_x1 - analysis.face_x0) * w.to_f64())
+        let fh = std.f64.max(16.0, (analysis.face_y1 - analysis.face_y0) * h.to_f64())
+        let side_f = std.f64.max(fh * 3.1, fw * 2.8)
+        if analysis.has_head_box {
+            let hw = (analysis.head_x1 - analysis.head_x0) * w.to_f64()
+            let hh = (analysis.head_y1 - analysis.head_y0) * h.to_f64()
+            side_f = std.f64.max(side_f, std.f64.max(hw, hh) * 1.15)
+        }
+        let max_dim = std.num.max(w, h).to_f64()
+        side_f = std.f64.clamp(side_f, 128.0, max_dim)
+        crop_side = std.f64.floor(side_f + 0.5).to_i64()
+        src_x0 = std.f64.floor(fcx - side_f * 0.5 + 0.5).to_i64()
+        src_y0 = std.f64.floor(fcy - side_f * 0.5 + 0.5).to_i64()
+        rx = std.f64.clamp((fw / side_f) * 0.72, 0.18, 0.36)
+        ry = std.f64.clamp((fh / side_f) * 0.72, 0.17, 0.34)
+        mask_cy = 0.49
+    } else {
+        crop_side = std.num.max(64i64, (h.to_f64() * 0.46).to_i64())
+        src_x0 = w / 2i64 - crop_side / 2i64
+        src_y0 = 0i64
+    }
+
+    let side_u = crop_side.to_u64()
+    let sq_rgba: Vec<u8> = Vec.with_capacity<u8>(side_u * side_u * 4u64)
+    for dy in 0..crop_side {
+        let sy = src_y0 + dy
+        for dx in 0..crop_side {
+            let sx = src_x0 + dx
+            if sx >= 0i64 && sx < w && sy >= 0i64 && sy < h {
+                let p = (sy * w + sx).to_u64() * 3u64
+                sq_rgba.push(im.rgb[p])
+                sq_rgba.push(im.rgb[p + 1u64])
+                sq_rgba.push(im.rgb[p + 2u64])
+                sq_rgba.push(255u8)
+            } else {
+                sq_rgba.push(255u8); sq_rgba.push(255u8); sq_rgba.push(255u8); sq_rgba.push(255u8)
+            }
+        }
+    }
+    let head_img = image.Image { w: crop_side.to_u32(), h: crop_side.to_u32(), pixels: move sq_rgba }
+    let head_png = try { image.png_encode(head_img)? } catch { _ => fail FramingError { message: "encode head crop failed" } }
+
+    // 1024x1024 cosine-feathered oval face mask
+    let mw: u64 = 1024u64
+    let mask_rgba: Vec<u8> = Vec.with_capacity<u8>(mw * mw * 4u64)
+    for py in 0..mw {
+        let dy_n = (py.to_f64() / 1024.0 - mask_cy) / ry
+        for px in 0..mw {
+            let dx_n = (px.to_f64() / 1024.0 - mask_cx) / rx
+            let r = std.f64.sqrt(dx_n * dx_n + dy_n * dy_n)
+            let m = if r <= 0.72 {
+                1.0
+            } else if r >= 1.08 {
+                0.0
+            } else {
+                0.5 * (1.0 + std.f64.cos(3.141592653589793 * (r - 0.72) / 0.36))
+            }
+            let u = std.f64.clamp(m * 255.0, 0.0, 255.0).to_u8()
+            mask_rgba.push(u); mask_rgba.push(u); mask_rgba.push(u); mask_rgba.push(255u8)
+        }
+    }
+    let mask_img = image.Image { w: 1024u32, h: 1024u32, pixels: move mask_rgba }
+    let mask_png = try { image.png_encode(mask_img)? } catch { _ => fail FramingError { message: "encode face mask failed" } }
+    (move head_png, move mask_png)
+}
+
+pub struct SheetDetection {
+    pub is_sheet: bool
+    pub spans_start: Vec<u64>
+    pub spans_end: Vec<u64>
+    pub y_end: u64
+}
+
+pub fn detect_sheet_panels(bytes: [u8]) -> SheetDetection fails { FramingError } {
+    let im = decode_image_rgba(bytes)?
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    if w < 32u64 || h < 32u64 {
+        return SheetDetection { is_sheet: false, spans_start: [], spans_end: [], y_end: h }
+    }
+    let rgb_im = decode_to_white_rgb(bytes)?
+    let (br, bg, bb) = border_bg_rgb(rgb_im)
+
+    let fg: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    let bg_cnt: u64 = 0u64
+    for i in 0..(w * h) {
+        let is_fg = if rgb_im.has_alpha_cutout {
+            im.pixels[i * 4u64 + 3u64] > 20u8
+        } else {
+            let dr = rgb_im.rgb[i * 3u64].to_f64() - br
+            let dg = rgb_im.rgb[i * 3u64 + 1u64].to_f64() - bg
+            let db = rgb_im.rgb[i * 3u64 + 2u64].to_f64() - bb
+            std.f64.sqrt(dr * dr + dg * dg + db * db) > 28.0
+        }
+        if is_fg { fg.push(1u8) } else { fg.push(0u8); bg_cnt = bg_cnt + 1u64 }
+    }
+    let bg_frac = bg_cnt.to_f64() / (w * h).to_f64()
+
+    // Trim bottom label strip if empty gap exists past 90% height
+    let y_end = h
+    let scan_lo = (h * 90u64) / 100u64
+    for y in scan_lo..h {
+        let cnt: u64 = 0u64
+        for x in 0..w { if fg[y * w + x] != 0u8 { cnt = cnt + 1u64 } }
+        if (cnt.to_f64() / w.to_f64()) < 0.002 {
+            // Check if text exists below
+            let max_below = 0.0
+            for y2 in y..h {
+                let c2: u64 = 0u64
+                for x in 0..w { if fg[y2 * w + x] != 0u8 { c2 = c2 + 1u64 } }
+                let d2 = c2.to_f64() / w.to_f64()
+                if d2 > max_below { max_below = d2 }
+            }
+            if max_below > 0.004 { y_end = y }
+            break
+        }
+    }
+
+    let min_run_w = std.num.max(16u64, (w * 5u64) / 100u64)
+    let runs_s: Vec<u64> = Vec.new<u64>()
+    let runs_e: Vec<u64> = Vec.new<u64>()
+    let in_run = false
+    let start: u64 = 0u64
+    for x in 0..w {
+        let col_cnt: u64 = 0u64
+        for y in 0..y_end { if fg[y * w + x] != 0u8 { col_cnt = col_cnt + 1u64 } }
+        let active = (col_cnt.to_f64() / std.f64.max(1.0, y_end.to_f64())) > 0.08
+        if active && !in_run {
+            in_run = true
+            start = x
+        } else if !active && in_run {
+            in_run = false
+            if x - start >= min_run_w {
+                runs_s.push(start)
+                runs_e.push(x)
+            }
+        }
+    }
+    if in_run && w - start >= min_run_w {
+        runs_s.push(start)
+        runs_e.push(w)
+    }
+
+    let gap_thresh = std.num.max(8u64, (w * 15u64) / 1000u64)
+    let ms: Vec<u64> = Vec.new<u64>()
+    let me: Vec<u64> = Vec.new<u64>()
+    for i in 0..runs_s.len() {
+        let s = runs_s[i]
+        let e = runs_e[i]
+        if !ms.is_empty() && s - me[me.len() - 1u64] < gap_thresh {
+            let last = me.len() - 1u64
+            me[last] = e
+        } else {
+            ms.push(s)
+            me.push(e)
+        }
+    }
+
+    let aspect = w.to_f64() / std.f64.max(1.0, h.to_f64())
+    let is_sheet = bg_frac >= 0.20 && aspect >= 1.15 && ms.len() >= 2u64 && ms.len() <= 5u64
+    SheetDetection { is_sheet, spans_start: move ms, spans_end: move me, y_end }
+}
+
+pub fn default_sheet_order(panel_count: u64) -> Vec<str> {
+    if panel_count <= 1u64 { return ["front"] }
+    if panel_count == 2u64 { return ["front", "back"] }
+    if panel_count == 3u64 { return ["front", "left", "back"] }
+    if panel_count == 4u64 { return ["front", "left", "back", "right"] }
+    ["front", "skip", "left", "back", "right"]
+}
+
+pub fn flip_horizontal_png(bytes: [u8]) -> Vec<u8> fails { FramingError } {
+    let im = decode_image_rgba(bytes)?
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let sx = w - 1u64 - x
+            let p = (y * w + sx) * 4u64
+            out.push(im.pixels[p])
+            out.push(im.pixels[p + 1u64])
+            out.push(im.pixels[p + 2u64])
+            out.push(im.pixels[p + 3u64])
+        }
+    }
+    let flipped = image.Image { w: im.w, h: im.h, pixels: move out }
+    try { image.png_encode(flipped)? } catch { _ => fail FramingError { message: "flip png encode failed" } }
+}
+
+pub fn split_character_sheet(bytes: [u8], order_opt: Option<Vec<str>>) -> Map<str, Vec<u8>> fails { FramingError } {
+    let im = decode_image_rgba(bytes)?
+    let w = im.w.to_u64()
+    let det = detect_sheet_panels(bytes)?
+    let order: Vec<str> = if order_opt is .Some(o) {
+        let copy: Vec<str> = Vec.new<str>()
+        for i in 0..o.len() { copy.push(o[i].clone()) }
+        while copy.len() > det.spans_start.len() && !det.spans_start.is_empty() && copy[copy.len() - 1u64] == "skip" {
+            let _ = try copy.pop()
+        }
+        move copy
+    } else {
+        default_sheet_order(det.spans_start.len())
+    }
+
+    let out: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    let n = order.len()
+    if n <= 1u64 {
+        if n == 1u64 && order[0] != "skip" {
+            let png = try { image.png_encode(im)? } catch { _ => fail FramingError { message: "encode panel failed" } }
+            out.insert(order[0].clone(), move png)
+        }
+        return move out
+    }
+
+    let cuts: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    cuts.push(0u64)
+    if det.spans_start.len() == n {
+        for i in 0..(n - 1u64) {
+            cuts.push((det.spans_end[i] + det.spans_start[i + 1u64]) / 2u64)
+        }
+    } else {
+        for i in 1..n {
+            cuts.push((w * i) / n)
+        }
+    }
+    cuts.push(w)
+
+    let y_end = det.y_end
+    // Pass 1: Extract raw panel slices and measure tight foreground bounding boxes across all panels
+    // so we can height-normalize & foot-baseline-align EVERY panel into an identical square frame!
+    let rgb_full = decode_to_white_rgb(bytes)?
+    let (br, bg, bb) = border_bg_rgb(rgb_full)
+    let bg_r = std.f64.clamp(br, 0.0, 255.0).to_u8()
+    let bg_g = std.f64.clamp(bg, 0.0, 255.0).to_u8()
+    let bg_b = std.f64.clamp(bb, 0.0, 255.0).to_u8()
+
+    let p_names: Vec<str> = Vec.new<str>()
+    let p_x0: Vec<u64> = Vec.new<u64>()
+    let p_x1: Vec<u64> = Vec.new<u64>()
+    let p_fx0: Vec<u64> = Vec.new<u64>()
+    let p_fx1: Vec<u64> = Vec.new<u64>()
+    let p_fy0: Vec<u64> = Vec.new<u64>()
+    let p_fy1: Vec<u64> = Vec.new<u64>()
+    let max_fg_dim: u64 = 1u64
+
+    for i in 0..n {
+        let vname = order[i]
+        if vname != "front" && vname != "left" && vname != "back" && vname != "right" {
+            continue
+        }
+        let x0 = cuts[i]
+        let x1 = cuts[i + 1u64]
+        if x1 <= x0 || y_end == 0u64 { continue }
+        let fx0 = x1
+        let fx1 = x0
+        let fy0 = y_end
+        let fy1 = 0u64
+        for y in 0..y_end {
+            for x in x0..x1 {
+                let idx = y * w + x
+                let is_fg = if rgb_full.has_alpha_cutout {
+                    im.pixels[idx * 4u64 + 3u64] > 20u8
+                } else {
+                    let dr = rgb_full.rgb[idx * 3u64].to_f64() - br
+                    let dg = rgb_full.rgb[idx * 3u64 + 1u64].to_f64() - bg
+                    let db = rgb_full.rgb[idx * 3u64 + 2u64].to_f64() - bb
+                    std.f64.sqrt(dr * dr + dg * dg + db * db) > 26.0
+                }
+                if is_fg {
+                    if x < fx0 { fx0 = x }
+                    if x + 1u64 > fx1 { fx1 = x + 1u64 }
+                    if y < fy0 { fy0 = y }
+                    if y + 1u64 > fy1 { fy1 = y + 1u64 }
+                }
+            }
+        }
+        if fx1 <= fx0 || fy1 <= fy0 {
+            fx0 = x0; fx1 = x1; fy0 = 0u64; fy1 = y_end
+        }
+        let fg_w = fx1 - fx0
+        let fg_h = fy1 - fy0
+        if fg_w > max_fg_dim { max_fg_dim = fg_w }
+        if fg_h > max_fg_dim { max_fg_dim = fg_h }
+        p_names.push(vname.clone())
+        p_x0.push(x0); p_x1.push(x1)
+        p_fx0.push(fx0); p_fx1.push(fx1)
+        p_fy0.push(fy0); p_fy1.push(fy1)
+    }
+
+    // Pass 2: Render every panel into a unified square canvas (at least 768x768, padded 1.14x around max_fg_dim)
+    // with IDENTICAL scale & aligned foot baseline (93% down from top) and horizontal center!
+    let canvas_raw = std.f64.ceil(max_fg_dim.to_f64() * 1.14).to_u64()
+    let side = std.num.max(768u64, std.num.min(1536u64, canvas_raw))
+    let scale = (side.to_f64() * 0.86) / std.f64.max(1.0, max_fg_dim.to_f64())
+    let foot_y = side.to_f64() * 0.93
+
+    for pi in 0..p_names.len() {
+        let fx0 = p_fx0[pi]
+        let fx1 = p_fx1[pi]
+        let fy0 = p_fy0[pi]
+        let fy1 = p_fy1[pi]
+        let cx_src = 0.5 * (fx0.to_f64() + fx1.to_f64())
+        let by_src = fy1.to_f64()
+        let buf: Vec<u8> = Vec.with_capacity<u8>(side * side * 4u64)
+        for dy in 0..side {
+            let sy_f = by_src - (foot_y - (dy.to_f64() + 0.5)) / scale
+            for dx in 0..side {
+                let sx_f = cx_src + ((dx.to_f64() + 0.5) - 0.5 * side.to_f64()) / scale
+                if sx_f < p_x0[pi].to_f64() || sx_f >= (p_x1[pi].to_f64() - 1.0) || sy_f < 0.0 || sy_f >= (y_end.to_f64() - 1.0) {
+                    buf.push(bg_r); buf.push(bg_g); buf.push(bg_b); buf.push(255u8)
+                } else {
+                    let ix = std.f64.floor(sx_f).to_u64()
+                    let iy = std.f64.floor(sy_f).to_u64()
+                    let tx = sx_f - ix.to_f64()
+                    let ty = sy_f - iy.to_f64()
+                    let p00 = (iy * w + ix) * 4u64
+                    let p10 = (iy * w + (ix + 1u64)) * 4u64
+                    let p01 = ((iy + 1u64) * w + ix) * 4u64
+                    let p11 = ((iy + 1u64) * w + (ix + 1u64)) * 4u64
+                    let w00 = (1.0 - tx) * (1.0 - ty)
+                    let w10 = tx * (1.0 - ty)
+                    let w01 = (1.0 - tx) * ty
+                    let w11 = tx * ty
+                    for c in 0u64..4u64 {
+                        let v = im.pixels[p00 + c].to_f64() * w00
+                            + im.pixels[p10 + c].to_f64() * w10
+                            + im.pixels[p01 + c].to_f64() * w01
+                            + im.pixels[p11 + c].to_f64() * w11
+                        buf.push(std.f64.clamp(v + 0.5, 0.0, 255.0).to_u8())
+                    }
+                }
+            }
+        }
+        let crop_im = image.Image { w: side.to_u32(), h: side.to_u32(), pixels: move buf }
+        let png = try { image.png_encode(crop_im)? } catch { _ => fail FramingError { message: "encode crop failed" } }
+        out.insert(p_names[pi].clone(), move png)
+    }
+    move out
+}
+
+test "blood onnx detector classifies reference image when BLOOD3D_TEST_IMAGE is set" {
+    provide { std.sys.Host, OnnxBridge } {
+        let p = std.sys.Env.var("BLOOD3D_TEST_IMAGE") ?? ""
+        let onnx_dir = std.sys.Env.var("BLOOD3D_ONNX_DIR") ?? ""
+        if !p.is_empty() && !onnx_dir.is_empty() && (std.sys.Fs.exists(p) ?? false) {
+            let bytes = std.sys.Fs.read(p)?
+            let a = analyze_subject_for_3d(bytes, onnx_dir)?
+            assert a.subject_kind == "full_body" || a.subject_kind == "chibi"
+            assert a.enable_hd_face
+            assert a.face_conf > 0.4
+            let (head_png, mask_png) = make_adaptive_hd_face_assets(bytes, a)?
+            assert head_png.len() > 1000u64
+            assert mask_png.len() > 1000u64
+        }
+    }
+}

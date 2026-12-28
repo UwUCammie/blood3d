@@ -1,0 +1,212 @@
+namespace blood3d_rocm
+
+pub shareable extern service HipKernels {
+    fn mem_info(mut free_bytes: u64, mut total_bytes: u64) -> i32 = "blood_hip_mem_info"
+    fn device_name(mut buf: [u8], buf_len: i32) -> i32 = "blood_hip_device_name"
+    fn sync() -> i32 = "blood_hip_sync"
+
+    fn rasterize_uv(
+        faces_ptr: u64,
+        uvs_ptr: u64,
+        num_faces: u32,
+        res: i32,
+        out_face_idx_ptr: u64,
+        out_bary_ptr: u64,
+        out_cov_ptr: u64,
+        stream_ptr: u64,
+    ) -> i32 = "blood_hip_rasterize_uv"
+
+    fn jfa_fill(
+        img_ptr: u64,
+        mask_ptr: u64,
+        h: i32,
+        w: i32,
+        c: i32,
+        out_ptr: u64,
+        stream_ptr: u64,
+    ) -> i32 = "blood_hip_jfa_fill"
+
+    fn project_view_uv(
+        p_ptr: u64,
+        n_ptr: u64,
+        k: u64,
+        eye_x: f32, eye_y: f32, eye_z: f32,
+        fx_x: f32, fx_y: f32, fx_z: f32,
+        rx_x: f32, rx_y: f32, rx_z: f32,
+        ux_x: f32, ux_y: f32, ux_z: f32,
+        tan_half_fov: f32,
+        ortho_half: f32,
+        is_ortho: i32,
+        view_ptr: u64,
+        h: i32,
+        w: i32,
+        c_view: i32,
+        depth_ptr: u64,
+        hd: i32,
+        wd: i32,
+        keep_ptr: u64,
+        fades_ptr: u64,
+        blend_exp: f32,
+        num_ptr: u64,
+        den_ptr: u64,
+        alpha_ptr: u64,
+        conf_ptr: u64,
+        stream_ptr: u64,
+    ) -> i32 = "blood_hip_project_view_uv"
+
+    fn lora_release_scratch() -> i32 = "blood_hip_lora_release_scratch"
+
+    fn lora_bypass_bf16_inplace(
+        x_ptr: u64,
+        base_out_ptr: u64,
+        down_ptr: u64,
+        up_ptr: u64,
+        m: i32,
+        k: i32,
+        r: i32,
+        n: i32,
+        scale: f32,
+        stream_ptr: u64,
+    ) -> i32 = "blood_hip_lora_bypass_bf16_inplace"
+
+    fn fp32_to_bf16(src_ptr: u64, dst_ptr: u64, n: u64, stream_ptr: u64) -> i32 = "blood_hip_fp32_to_bf16"
+}
+
+pub shareable extern service SysBridge {
+    fn drop_page_cache(path: std.ffi.CStr) -> i32 = "blood_sys_drop_page_cache"
+    fn trim_heap() -> i32 = "blood_sys_trim_heap"
+    fn cpu_fp32_to_bf16(@ptr src: [f32], @ptr mut dst: [u16], n: u64) -> () = "blood_cpu_fp32_to_bf16"
+    fn mmap_ro(path: std.ffi.CStr, mut out_size: u64) -> u64 = "blood_sys_mmap_ro"
+    fn munmap_ro(addr: u64, size: u64) -> i32 = "blood_sys_munmap_ro"
+}
+
+@export("b3d_hip_mem_info")
+pub fn b3d_hip_mem_info(mut free_bytes: u64, mut total_bytes: u64) -> i32 needs { HipKernels } {
+    HipKernels.mem_info(mut free_bytes, mut total_bytes)
+}
+
+@export("b3d_hip_sync")
+pub fn b3d_hip_sync() -> i32 needs { HipKernels } {
+    HipKernels.sync()
+}
+
+@export("b3d_hip_rasterize_uv")
+pub fn b3d_hip_rasterize_uv(
+    faces_ptr: u64,
+    uvs_ptr: u64,
+    num_faces: u32,
+    res: i32,
+    out_face_idx_ptr: u64,
+    out_bary_ptr: u64,
+    out_cov_ptr: u64,
+    stream_ptr: u64,
+) -> i32 needs { HipKernels } {
+    HipKernels.rasterize_uv(
+        faces_ptr, uvs_ptr, num_faces, res,
+        out_face_idx_ptr, out_bary_ptr, out_cov_ptr, stream_ptr
+    )
+}
+
+@export("b3d_hip_jfa_fill")
+pub fn b3d_hip_jfa_fill(
+    img_ptr: u64,
+    mask_ptr: u64,
+    h: i32,
+    w: i32,
+    c: i32,
+    out_ptr: u64,
+    stream_ptr: u64,
+) -> i32 needs { HipKernels } {
+    HipKernels.jfa_fill(img_ptr, mask_ptr, h, w, c, out_ptr, stream_ptr)
+}
+
+@export("b3d_hip_project_view_uv")
+pub fn b3d_hip_project_view_uv(
+    p_ptr: u64,
+    n_ptr: u64,
+    k: u64,
+    eye_x: f32, eye_y: f32, eye_z: f32,
+    fx_x: f32, fx_y: f32, fx_z: f32,
+    rx_x: f32, rx_y: f32, rx_z: f32,
+    ux_x: f32, ux_y: f32, ux_z: f32,
+    tan_half_fov: f32,
+    ortho_half: f32,
+    is_ortho: i32,
+    view_ptr: u64,
+    h: i32,
+    w: i32,
+    c_view: i32,
+    depth_ptr: u64,
+    hd: i32,
+    wd: i32,
+    keep_ptr: u64,
+    fades_ptr: u64,
+    blend_exp: f32,
+    num_ptr: u64,
+    den_ptr: u64,
+    alpha_ptr: u64,
+    conf_ptr: u64,
+    stream_ptr: u64,
+) -> i32 needs { HipKernels } {
+    HipKernels.project_view_uv(
+        p_ptr, n_ptr, k,
+        eye_x, eye_y, eye_z,
+        fx_x, fx_y, fx_z,
+        rx_x, rx_y, rx_z,
+        ux_x, ux_y, ux_z,
+        tan_half_fov, ortho_half, is_ortho,
+        view_ptr, h, w, c_view,
+        depth_ptr, hd, wd,
+        keep_ptr, fades_ptr, blend_exp,
+        num_ptr, den_ptr, alpha_ptr, conf_ptr, stream_ptr
+    )
+}
+
+@export("b3d_hip_lora_bypass_bf16_inplace")
+pub fn b3d_hip_lora_bypass_bf16_inplace(
+    x_ptr: u64,
+    base_out_ptr: u64,
+    down_ptr: u64,
+    up_ptr: u64,
+    m: i32,
+    k: i32,
+    r: i32,
+    n: i32,
+    scale: f32,
+    stream_ptr: u64,
+) -> i32 needs { HipKernels } {
+    HipKernels.lora_bypass_bf16_inplace(
+        x_ptr, base_out_ptr, down_ptr, up_ptr,
+        m, k, r, n, scale, stream_ptr
+    )
+}
+
+@export("b3d_hip_lora_release_scratch")
+pub fn b3d_hip_lora_release_scratch() -> i32 needs { HipKernels } {
+    HipKernels.lora_release_scratch()
+}
+
+@export("b3d_hip_fp32_to_bf16")
+pub fn b3d_hip_fp32_to_bf16(src_ptr: u64, dst_ptr: u64, n: u64, stream_ptr: u64) -> i32 needs { HipKernels } {
+    HipKernels.fp32_to_bf16(src_ptr, dst_ptr, n, stream_ptr)
+}
+
+@export("b3d_sys_drop_page_cache")
+pub fn b3d_sys_drop_page_cache(path: std.ffi.CStr) -> i32 needs { SysBridge } {
+    SysBridge.drop_page_cache(path)
+}
+
+@export("b3d_sys_trim_heap")
+pub fn b3d_sys_trim_heap() -> i32 needs { SysBridge } {
+    SysBridge.trim_heap()
+}
+
+test "hip mem info returns valid rx 7900 xt vram" {
+    provide { HipKernels } {
+        let f: u64 = 0u64
+        let t: u64 = 0u64
+        let rc = HipKernels.mem_info(mut f, mut t)
+        assert rc == 0
+        assert t > 1000000000u64
+    }
+}

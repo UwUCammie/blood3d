@@ -1,0 +1,505 @@
+namespace blood3d_rig
+
+// Pure Blood Anatomical Character Auto-Rigger & Skeleton Solver.
+// Replaces heavy JavaScript geometry cross-section math from baku_autorig.js with fast native Blood,
+// and upgrades the 22-bone humanoid rig with automatic anthropomorphic Tail (Tail.001..003) &
+// Wing (Wing.L/R) bone detection for characters like bee_guy.png!
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BoneSpec {
+    pub name: str
+    pub head: Vec3
+    pub tail: Vec3
+    pub parent: Option<str> = .None
+    pub connect: bool = false
+    pub deform: bool = true
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RigPlan {
+    pub vertices: u64
+    pub faces: u64
+    pub is_a_or_t_pose: bool
+    pub body_height_m: f64
+    pub total_height_m: f64
+    pub has_tail: bool
+    pub has_wings: bool
+    pub bones: Vec<BoneSpec>
+}
+
+fn percentile_f64(mut vals: Vec<f64>, p: f64) -> f64 {
+    let n = vals.len()
+    if n == 0u64 { return 0.0 }
+    vals.sort_by { (a: f64, b: f64) -> std.Ordering =>
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    if n == 1u64 { return vals[0] }
+    let idx = (p / 100.0) * (n - 1u64).to_f64()
+    let lo = std.f64.floor(idx).to_u64()
+    let hi = std.num.min(lo + 1u64, n - 1u64)
+    let t = idx - lo.to_f64()
+    vals[lo] * (1.0 - t) + vals[hi] * t
+}
+
+fn median_f64(mut vals: Vec<f64>) -> f64 {
+    percentile_f64(mut vals, 50.0)
+}
+
+fn round4(x: f64) -> f64 {
+    std.f64.floor(x * 10000.0 + 0.5) / 10000.0
+}
+
+fn v3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: round4(x), y: round4(y), z: round4(z) }
+}
+
+fn center_y_core(xs: [f64], ys: [f64], zs: [f64], body_h: f64, z: f64, x_max: f64) -> f64 {
+    let n = xs.len()
+    let sl: Vec<f64> = Vec.new<f64>()
+    for i in 0..n {
+        if std.f64.abs(zs[i] - z) <= 0.022 * body_h && std.f64.abs(xs[i]) <= x_max {
+            sl.push(ys[i])
+        }
+    }
+    if sl.len() < 8u64 { return 0.0 }
+    let s1 = sl.clone()
+    let y_front = percentile_f64(mut sl, 8.0)
+    let y_back = percentile_f64(mut s1, 92.0)
+    // True torso anteroposterior center, clamped against rear appendages (tail/wings)
+    0.5 * (y_front + std.f64.min(y_back, y_front + 0.24 * body_h))
+}
+
+fn leg_xy_at(xs: [f64], ys: [f64], zs: [f64], body_h: f64, y_hips: f64, z: f64, def_x: f64) -> (f64, f64) {
+    let n = xs.len()
+    let lx: Vec<f64> = Vec.new<f64>()
+    let ly: Vec<f64> = Vec.new<f64>()
+    for i in 0..n {
+        if std.f64.abs(zs[i] - z) <= 0.024 * body_h {
+            let ax = std.f64.abs(xs[i])
+            if ax > 0.008 * body_h && ax < 0.14 * body_h && ys[i] < y_hips + 0.10 * body_h {
+                lx.push(ax)
+                ly.push(ys[i])
+            }
+        }
+    }
+    if lx.len() < 10u64 { return (def_x, y_hips) }
+    (median_f64(mut lx), median_f64(mut ly))
+}
+
+fn arm_yz_at(
+    xs: [f64], ys: [f64], zs: [f64],
+    body_h: f64, z_crotch: f64, z_neck: f64, z_shoulder: f64, y_chest: f64,
+    shoulder_x: f64, max_reach: f64, frac: f64,
+) -> (f64, f64, f64) {
+    let n = xs.len()
+    let span = std.f64.max(0.08 * body_h, max_reach - shoulder_x)
+    let tx = shoulder_x + frac * span
+    let tol = std.f64.max(0.024 * body_h, 0.10 * span)
+    let ays: Vec<f64> = Vec.new<f64>()
+    let azs: Vec<f64> = Vec.new<f64>()
+    for i in 0..n {
+        // Supports both T-pose (horizontal arms) and A-pose (arms angled downward ~35-45 deg to hip level)
+        // Keep shoulder/proximal arm above waist so hip pouches never pull shoulder down, while allowing
+        // distal A-pose forearms/hands (frac >= 0.35) to track cleanly down to hip/crotch height!
+        let z_lo = if frac < 0.35 { z_shoulder - 0.14 * body_h } else { z_crotch - 0.04 * body_h }
+        let z_hi = z_shoulder + 0.08 * body_h
+        let y_lim = if frac > 0.65 { y_chest + 0.28 * body_h } else { y_chest + 0.16 * body_h }
+        if zs[i] >= z_lo && zs[i] <= z_hi && ys[i] <= y_lim {
+            if std.f64.abs(std.f64.abs(xs[i]) - tx) <= tol {
+                ays.push(ys[i])
+                azs.push(zs[i])
+            }
+        }
+    }
+    if ays.len() < 8u64 {
+        return (tx, y_chest, z_shoulder)
+    }
+    (tx, median_f64(mut ays), median_f64(mut azs))
+}
+
+/// Convert glTF Y-up coordinates into Blender Z-up normalized space (feet at Z=0, height=target_h, facing -Y)
+/// and compute exact anatomical bone placement (22 humanoid bones + auto Tail & Wings!).
+pub fn analyze_and_plan_rig_from_mesh(
+    raw_verts: [f32],
+    num_faces: u64,
+    target_height: f64,
+) -> RigPlan {
+    let n = raw_verts.len() / 3u64
+    if n == 0u64 {
+        return RigPlan {
+            vertices: 0u64, faces: 0u64, is_a_or_t_pose: true,
+            body_height_m: target_height, total_height_m: target_height,
+            has_tail: false, has_wings: false, bones: [],
+        }
+    }
+
+    // glTF is Y-up (+Y up, +Z front); Blender import maps (x, y, z)_gltf -> (x, -z, y)_blender
+    // so front faces -Y and up is +Z!
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    let zs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let min_x = 1.0e30
+    let max_x = -1.0e30
+    let min_y = 1.0e30
+    let max_y = -1.0e30
+    let min_z = 1.0e30
+    let max_z = -1.0e30
+    for i in 0..n {
+        let gx = raw_verts[i * 3u64].to_f64()
+        let gy = raw_verts[i * 3u64 + 1u64].to_f64()
+        let gz = raw_verts[i * 3u64 + 2u64].to_f64()
+        let bx = gx
+        let by = -gz
+        let bz = gy
+        xs.push(bx); ys.push(by); zs.push(bz)
+        if bx < min_x { min_x = bx }
+        if bx > max_x { max_x = bx }
+        if by < min_y { min_y = by }
+        if by > max_y { max_y = by }
+        if bz < min_z { min_z = bz }
+        if bz > max_z { max_z = bz }
+    }
+
+    let cx = 0.5 * (min_x + max_x)
+    let cy = 0.5 * (min_y + max_y)
+    let raw_h = std.f64.max(1.0e-5, max_z - min_z)
+    let sc = target_height / raw_h
+    for i in 0..n {
+        xs[i] = (xs[i] - cx) * sc
+        ys[i] = (ys[i] - cy) * sc
+        zs[i] = (zs[i] - min_z) * sc
+    }
+    let total_h = target_height
+
+    // 1. Detect true skull top (ignoring tall fox/cat ears, antennae, horns, hats)
+    let z_skull = total_h
+    for s in 0..=40u64 {
+        let frac = 0.99 - (0.28 * s.to_f64()) / 40.0
+        let z = frac * total_h
+        let band = 0.015 * total_h
+        let center_cnt: u64 = 0u64
+        let left_cnt: u64 = 0u64
+        let right_cnt: u64 = 0u64
+        for i in 0..n {
+            if std.f64.abs(zs[i] - z) > band { continue }
+            let x = xs[i]
+            if std.f64.abs(x) < 0.04 * total_h { center_cnt = center_cnt + 1u64 }
+            if x > 0.005 * total_h && x < 0.06 * total_h { left_cnt = left_cnt + 1u64 }
+            if x < -0.005 * total_h && x > -0.06 * total_h { right_cnt = right_cnt + 1u64 }
+        }
+        if center_cnt >= 18u64 && left_cnt >= 6u64 && right_cnt >= 6u64 {
+            z_skull = std.f64.min(total_h, z + band)
+            break
+        }
+    }
+    let body_h = z_skull
+
+    // 2. Detect neck height: narrowest central X-span in [0.74, 0.89] * body_h
+    let z_neck = 0.82 * body_h
+    let best_neck_w = 1.0e9
+    for s in 0..=35u64 {
+        let frac = 0.74 + (0.15 * s.to_f64()) / 35.0
+        let z = frac * body_h
+        let band = 0.012 * body_h
+        let ys_sl: Vec<f64> = Vec.new<f64>()
+        for i in 0..n {
+            if std.f64.abs(zs[i] - z) <= band { ys_sl.push(ys[i]) }
+        }
+        if ys_sl.len() < 15u64 { continue }
+        let y_cut = percentile_f64(mut ys_sl, 65.0)
+        let core_x: Vec<f64> = Vec.new<f64>()
+        for i in 0..n {
+            if std.f64.abs(zs[i] - z) <= band && std.f64.abs(xs[i]) < 0.14 * body_h && ys[i] <= y_cut {
+                core_x.push(xs[i])
+            }
+        }
+        if core_x.len() < 12u64 { continue }
+        let cx_copy = core_x.clone()
+        let w_span = percentile_f64(mut core_x, 90.0) - percentile_f64(mut cx_copy, 10.0)
+        if w_span < best_neck_w {
+            best_neck_w = w_span
+            z_neck = z
+        }
+    }
+    z_neck = std.f64.clamp(z_neck, 0.76 * body_h, 0.87 * body_h)
+    let z_head_mid = z_neck + 0.42 * (z_skull - z_neck)
+
+    // 3. Detect crotch / leg split in [0.40, 0.56] * body_h first (never drop down to knee height
+    // when shapely upper thighs touch!). Fallback to AP-pinch minimum in [0.42, 0.53] * body_h.
+    let z_crotch = 0.465 * body_h
+    let found_gap = false
+    for s in 0..=40u64 {
+        let frac = 0.56 - (0.16 * s.to_f64()) / 40.0
+        let z = frac * body_h
+        let band = 0.012 * body_h
+        let left_n: u64 = 0u64
+        let right_n: u64 = 0u64
+        let center_n: u64 = 0u64
+        let slice_n: u64 = 0u64
+        for i in 0..n {
+            if std.f64.abs(zs[i] - z) > band { continue }
+            slice_n = slice_n + 1u64
+            let x = xs[i]
+            if x > 0.015 * body_h && x < 0.14 * body_h { left_n = left_n + 1u64 }
+            if x < -0.015 * body_h && x > -0.14 * body_h { right_n = right_n + 1u64 }
+            if std.f64.abs(x) <= 0.010 * body_h { center_n = center_n + 1u64 }
+        }
+        if slice_n >= 25u64 && left_n > 12u64 && right_n > 12u64 && center_n <= std.num.max(2u64, slice_n / 50u64) {
+            z_crotch = z + 0.015 * body_h
+            found_gap = true
+            break
+        }
+    }
+    if !found_gap {
+        // Touching upper thighs: locate the narrowest front-to-back AP pinch along X=0 in [0.42, 0.53] * body_h!
+        let best_ap = 1.0e9
+        for s in 0..=24u64 {
+            let frac = 0.42 + (0.11 * s.to_f64()) / 24.0
+            let z = frac * body_h
+            let band = 0.014 * body_h
+            let cys: Vec<f64> = Vec.new<f64>()
+            for i in 0..n {
+                if std.f64.abs(zs[i] - z) <= band && std.f64.abs(xs[i]) <= 0.025 * body_h {
+                    cys.push(ys[i])
+                }
+            }
+            if cys.len() >= 10u64 {
+                let cys2 = cys.clone()
+                let ap = percentile_f64(mut cys, 90.0) - percentile_f64(mut cys2, 10.0)
+                if ap < best_ap {
+                    best_ap = ap
+                    z_crotch = z
+                }
+            }
+        }
+    }
+    z_crotch = std.f64.clamp(z_crotch, 0.42 * body_h, 0.54 * body_h)
+    let z_hips = std.f64.clamp(z_crotch + 0.045 * body_h, 0.46 * body_h, 0.58 * body_h)
+    let z_shoulder = z_neck - 0.042 * body_h
+    let z_spine = z_hips + 0.36 * (z_shoulder - z_hips)
+    let z_chest = z_hips + 0.72 * (z_shoulder - z_hips)
+
+    let y_hips = center_y_core(xs, ys, zs, body_h, z_hips, 0.08 * body_h)
+    let y_spine = center_y_core(xs, ys, zs, body_h, z_spine, 0.08 * body_h)
+    let y_chest = center_y_core(xs, ys, zs, body_h, z_chest, 0.08 * body_h)
+    let y_neck = center_y_core(xs, ys, zs, body_h, z_neck, 0.06 * body_h)
+    let y_head = center_y_core(xs, ys, zs, body_h, z_head_mid, 0.08 * body_h)
+
+    // 4. Leg centerlines
+    let z_knee = 0.54 * z_crotch
+    let z_ankle = 0.085 * body_h
+    let z_foot = 0.022 * body_h
+    let (hip_x_raw, hip_y) = leg_xy_at(xs, ys, zs, body_h, y_hips, z_crotch - 0.03 * body_h, 0.065 * body_h)
+    let hip_x = std.f64.clamp(hip_x_raw, 0.042 * body_h, 0.095 * body_h)
+    let (knee_x, knee_y) = leg_xy_at(xs, ys, zs, body_h, y_hips, z_knee, hip_x * 0.92)
+    let (ankle_x, ankle_y) = leg_xy_at(xs, ys, zs, body_h, y_hips, z_ankle, hip_x * 0.88)
+
+    let foot_ys: Vec<f64> = Vec.new<f64>()
+    for i in 0..n {
+        if zs[i] <= 0.055 * body_h { foot_ys.push(ys[i]) }
+    }
+    let toe_y = if foot_ys.len() > 20u64 {
+        std.f64.min(percentile_f64(mut foot_ys, 6.0), ankle_y - 0.045 * body_h)
+    } else {
+        ankle_y - 0.08 * body_h
+    }
+
+    // 5. Arm reach & T-pose / A-pose / Narrow Arms-at-Sides detection
+    let shoulder_x = 0.095 * body_h
+    let collar_x = shoulder_x * 0.34
+    let arm_abs_x: Vec<f64> = Vec.new<f64>()
+    for i in 0..n {
+        if zs[i] >= std.f64.max(0.28 * body_h, z_crotch - 0.10 * body_h) && zs[i] <= z_neck + 0.02 * body_h {
+            arm_abs_x.push(std.f64.abs(xs[i]))
+        }
+    }
+    let max_reach = if arm_abs_x.len() > 30u64 { percentile_f64(mut arm_abs_x, 99.0) } else { shoulder_x + 0.25 * body_h }
+    let is_at_pose = (max_reach - shoulder_x) > 0.125 * body_h
+    let is_narrow_arms = (max_reach - shoulder_x) < 0.165 * body_h
+
+    let (_, sh_y, sh_z_raw) = arm_yz_at(xs, ys, zs, body_h, z_crotch, z_neck, z_shoulder, y_chest, shoulder_x, max_reach, 0.06)
+    let sh_z = std.f64.clamp(sh_z_raw, z_chest + 0.02 * body_h, z_neck - 0.015 * body_h)
+    let (el_x, el_y, el_z) = arm_yz_at(xs, ys, zs, body_h, z_crotch, z_neck, z_shoulder, y_chest, shoulder_x, max_reach, 0.46)
+    let (wr_x, wr_y, wr_z) = arm_yz_at(xs, ys, zs, body_h, z_crotch, z_neck, z_shoulder, y_chest, shoulder_x, max_reach, 0.80)
+    let (ht_x, ht_y, ht_z) = arm_yz_at(xs, ys, zs, body_h, z_crotch, z_neck, z_shoulder, y_chest, shoulder_x, max_reach, 0.95)
+
+    // When arms hang steeply downward near the hips (common in 4-view character sheets!),
+    // slice by Z instead of X and track the outermost lateral cluster strictly outside the hip/thigh silhouette!
+    if is_narrow_arms {
+        let z_el_t = sh_z - 0.44 * (sh_z - (z_crotch - 0.03 * body_h))
+        let z_wr_t = sh_z - 0.84 * (sh_z - (z_crotch - 0.03 * body_h))
+        let z_ht_t = z_crotch - 0.075 * body_h
+        let targets_z: [f64; 3] = [z_el_t, z_wr_t, z_ht_t]
+        let out_x: [f64; 3] = [shoulder_x + 0.045 * body_h, shoulder_x + 0.085 * body_h, max_reach * 0.96]
+        let out_y: [f64; 3] = [y_chest, y_hips, y_hips]
+        for ti in 0..3u64 {
+            let tz = targets_z[ti]
+            let sxs: Vec<f64> = Vec.new<f64>()
+            for i in 0..n {
+                if std.f64.abs(zs[i] - tz) <= 0.020 * body_h && ys[i] <= y_chest + 0.16 * body_h {
+                    let ax = std.f64.abs(xs[i])
+                    if ax > 0.105 * body_h { sxs.push(ax) }
+                }
+            }
+            if sxs.len() >= 14u64 {
+                let x_hi = percentile_f64(mut sxs, 97.0)
+                // Inner edge of outer arm cylinder (~0.045*body_h inward from outer skin)
+                let x_lo = std.f64.max(0.115 * body_h, x_hi - 0.048 * body_h)
+                let cxs: Vec<f64> = Vec.new<f64>()
+                let cys: Vec<f64> = Vec.new<f64>()
+                for i in 0..n {
+                    if std.f64.abs(zs[i] - tz) <= 0.020 * body_h && ys[i] <= y_chest + 0.16 * body_h {
+                        let ax = std.f64.abs(xs[i])
+                        if ax >= x_lo && ax <= x_hi {
+                            cxs.push(ax); cys.push(ys[i])
+                        }
+                    }
+                }
+                if cxs.len() >= 8u64 {
+                    out_x[ti] = median_f64(mut cxs)
+                    out_y[ti] = median_f64(mut cys)
+                }
+            }
+        }
+        el_x = out_x[0]; el_y = out_y[0]; el_z = z_el_t
+        wr_x = out_x[1]; wr_y = out_y[1]; wr_z = z_wr_t
+        ht_x = std.f64.max(out_x[2], wr_x + 0.015 * body_h); ht_y = out_y[2]; ht_z = z_ht_t
+    }
+
+    // 6. Build 22 standard humanoid bones
+    let bones: Vec<BoneSpec> = Vec.with_capacity<BoneSpec>(28u64)
+    bones.push(BoneSpec { name: "Root", head: v3(0.0, 0.0, 0.0), tail: v3(0.0, 0.0, 0.14 * body_h), parent: .None, connect: false, deform: false })
+    bones.push(BoneSpec { name: "Hips", head: v3(0.0, y_hips, z_hips), tail: v3(0.0, y_spine, z_spine), parent: .Some("Root"), connect: false, deform: true })
+    bones.push(BoneSpec { name: "Spine", head: v3(0.0, y_spine, z_spine), tail: v3(0.0, y_chest, z_chest), parent: .Some("Hips"), connect: true, deform: true })
+    bones.push(BoneSpec { name: "Chest", head: v3(0.0, y_chest, z_chest), tail: v3(0.0, y_neck, z_neck), parent: .Some("Spine"), connect: true, deform: true })
+    bones.push(BoneSpec { name: "Neck", head: v3(0.0, y_neck, z_neck), tail: v3(0.0, y_head, z_head_mid), parent: .Some("Chest"), connect: true, deform: true })
+    bones.push(BoneSpec { name: "Head", head: v3(0.0, y_head, z_head_mid), tail: v3(0.0, y_head, z_skull), parent: .Some("Neck"), connect: true, deform: true })
+
+    let sides: [(str, f64); 2] = [("L", 1.0), ("R", -1.0)]
+    for si in 0..2u64 {
+        let sd = sides[si].0
+        let sg = sides[si].1
+        bones.push(BoneSpec { name: "Shoulder.${sd}", head: v3(sg * collar_x, y_chest, sh_z + 0.01 * body_h), tail: v3(sg * shoulder_x, sh_y, sh_z), parent: .Some("Chest"), connect: false, deform: true })
+        bones.push(BoneSpec { name: "UpperArm.${sd}", head: v3(sg * shoulder_x, sh_y, sh_z), tail: v3(sg * el_x, el_y, el_z), parent: .Some("Shoulder.${sd}"), connect: true, deform: true })
+        bones.push(BoneSpec { name: "LowerArm.${sd}", head: v3(sg * el_x, el_y, el_z), tail: v3(sg * wr_x, wr_y, wr_z), parent: .Some("UpperArm.${sd}"), connect: true, deform: true })
+        bones.push(BoneSpec { name: "Hand.${sd}", head: v3(sg * wr_x, wr_y, wr_z), tail: v3(sg * ht_x, ht_y, ht_z), parent: .Some("LowerArm.${sd}"), connect: true, deform: true })
+
+        bones.push(BoneSpec { name: "UpperLeg.${sd}", head: v3(sg * hip_x, hip_y, z_crotch), tail: v3(sg * knee_x, knee_y, z_knee), parent: .Some("Hips"), connect: false, deform: true })
+        bones.push(BoneSpec { name: "LowerLeg.${sd}", head: v3(sg * knee_x, knee_y, z_knee), tail: v3(sg * ankle_x, ankle_y, z_ankle), parent: .Some("UpperLeg.${sd}"), connect: true, deform: true })
+        bones.push(BoneSpec { name: "Foot.${sd}", head: v3(sg * ankle_x, ankle_y, z_ankle), tail: v3(sg * ankle_x, ankle_y - 0.025 * body_h, z_foot), parent: .Some("LowerLeg.${sd}"), connect: true, deform: true })
+        bones.push(BoneSpec { name: "Toe.${sd}", head: v3(sg * ankle_x, ankle_y - 0.025 * body_h, z_foot), tail: v3(sg * ankle_x, toe_y, z_foot), parent: .Some("Foot.${sd}"), connect: true, deform: true })
+    }
+
+    // 7. Automatic Anthropomorphic Tail / Bee Abdomen Detection (+Y behind pelvis)
+    let tail_ys: Vec<f64> = Vec.new<f64>()
+    let tail_zs: Vec<f64> = Vec.new<f64>()
+    let tail_xs: Vec<f64> = Vec.new<f64>()
+    let y_tail_thresh = y_hips + 0.11 * body_h
+    for i in 0..n {
+        if zs[i] >= 0.18 * body_h && zs[i] <= z_spine + 0.04 * body_h && ys[i] > y_tail_thresh {
+            tail_xs.push(xs[i])
+            tail_ys.push(ys[i])
+            tail_zs.push(zs[i])
+        }
+    }
+    let has_tail = tail_ys.len() >= 120u64
+    if has_tail {
+        let ty_copy = tail_ys.clone()
+        let y_t_max = percentile_f64(mut tail_ys, 96.0)
+        let x_t_med = median_f64(mut tail_xs)
+        let z_t_med = median_f64(mut tail_zs)
+        let _ = ty_copy
+        if y_t_max > y_hips + 0.16 * body_h {
+            let p0 = v3(x_t_med * 0.25, y_hips + 0.07 * body_h, z_hips - 0.01 * body_h)
+            let p1 = v3(x_t_med * 0.55, y_hips + 0.42 * (y_t_max - y_hips), 0.5 * (z_hips + z_t_med))
+            let p2 = v3(x_t_med * 0.85, y_hips + 0.76 * (y_t_max - y_hips), z_t_med)
+            let p3 = v3(x_t_med, y_t_max, z_t_med - 0.03 * body_h)
+            bones.push(BoneSpec { name: "Tail.001", head: p0, tail: p1, parent: .Some("Hips"), connect: false, deform: true })
+            bones.push(BoneSpec { name: "Tail.002", head: p1, tail: p2, parent: .Some("Tail.001"), connect: true, deform: true })
+            bones.push(BoneSpec { name: "Tail.003", head: p2, tail: p3, parent: .Some("Tail.002"), connect: true, deform: true })
+        } else {
+            has_tail = false
+        }
+    }
+
+    // 8. Automatic Back Wings Detection (+Y behind upper back / chest, above/below or behind sleeves)
+    let wing_xs: Vec<f64> = Vec.new<f64>()
+    let wing_ys: Vec<f64> = Vec.new<f64>()
+    let wing_zs: Vec<f64> = Vec.new<f64>()
+    let y_wing_thresh = y_chest + 0.12 * body_h
+    for i in 0..n {
+        let ax = std.f64.abs(xs[i])
+        let in_wing_z = (zs[i] >= z_spine + 0.02 * body_h && zs[i] <= z_neck + 0.12 * body_h)
+        let outside_sleeve_z = (zs[i] > sh_z + 0.065 * body_h) || (zs[i] < sh_z - 0.065 * body_h) || (ys[i] > y_chest + 0.16 * body_h)
+        if in_wing_z && outside_sleeve_z && ys[i] > y_wing_thresh && ax > 0.06 * body_h && ax < 0.34 * body_h {
+            wing_xs.push(ax)
+            wing_ys.push(ys[i])
+            wing_zs.push(zs[i])
+        }
+    }
+    let has_wings = wing_xs.len() >= 100u64
+    if has_wings {
+        let wx_tip = percentile_f64(mut wing_xs, 92.0)
+        let wy_tip = percentile_f64(mut wing_ys, 92.0)
+        let wz_tip = percentile_f64(mut wing_zs, 72.0)
+        if wx_tip > 0.14 * body_h && wy_tip > y_chest + 0.13 * body_h {
+            // Place Wing root cleanly behind shoulder blades (never intersecting puffy sleeves!)
+            let wy_root = y_chest + 0.13 * body_h
+            let wz_root = sh_z + 0.02 * body_h
+            bones.push(BoneSpec { name: "Wing.L", head: v3(0.05 * body_h, wy_root, wz_root), tail: v3(wx_tip, wy_tip, wz_tip), parent: .Some("Chest"), connect: false, deform: true })
+            bones.push(BoneSpec { name: "Wing.R", head: v3(-0.05 * body_h, wy_root, wz_root), tail: v3(-wx_tip, wy_tip, wz_tip), parent: .Some("Chest"), connect: false, deform: true })
+        } else {
+            has_wings = false
+        }
+    }
+
+    RigPlan {
+        vertices: n,
+        faces: num_faces,
+        is_a_or_t_pose: is_at_pose,
+        body_height_m: round4(body_h),
+        total_height_m: round4(total_h),
+        has_tail,
+        has_wings,
+        bones: move bones,
+    }
+}
+
+pub fn plan_rig_for_glb_file(path: str, target_height: f64) -> RigPlan needs { std.sys.Fs } fails { blood3d_rocm.GlbError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { e => fail blood3d_rocm.GlbError { message: "read glb failed: ${e.path}" } }
+    let mesh = blood3d_rocm.load_glb_mesh_bytes(raw)?
+    analyze_and_plan_rig_from_mesh(mesh.verts, mesh.faces.len() / 3u64, target_height)
+}
+
+test "blood auto-rigger builds valid 22+ bone skeleton" {
+    // Synthetic humanoid point cloud + bee tail behind hips
+    let verts: Vec<f32> = Vec.new<f32>()
+    // Torso/head/legs points
+    for iz in 0..40u64 {
+        let gy = iz.to_f32() / 40.0f32
+        for ix in 0..10u64 {
+            let gx = (ix.to_f32() - 4.5f32) * 0.03f32
+            verts.push(gx); verts.push(gy); verts.push(0.02f32)
+            verts.push(gx); verts.push(gy); verts.push(-0.02f32)
+        }
+    }
+    // Protruding posterior tail in glTF (-Z => Blender +Y!)
+    for it in 0..150u64 {
+        let t = it.to_f32() / 150.0f32
+        verts.push(0.0f32)
+        verts.push(0.40f32 - t * 0.12f32)
+        verts.push(-0.14f32 - t * 0.20f32)
+    }
+    let plan = analyze_and_plan_rig_from_mesh(verts, 100u64, 1.70)
+    assert plan.bones.len() >= 25u64
+    assert plan.has_tail
+}

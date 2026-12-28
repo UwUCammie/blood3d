@@ -1,0 +1,17 @@
+Package {
+    name: "blood3d_rocm"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "b3d_*",
+            "blood_hip_*",
+            "blood_sys_*",
+            "blood_cpu_*",
+        ]
+        linux: Link {
+            c_sources: ["csrc/sys_bridge.c"]
+            c_flags: ["-O3", "-std=c11"]
+            libs: ["dl"]
+        }
+    }
+}

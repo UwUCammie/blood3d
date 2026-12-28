@@ -1,0 +1,38 @@
+name: Pure-Blood & Issue-First Guard
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  enforce-pure-blood-and-issue-link:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify PR links a GitHub Issue (Fixes/Closes/Resolves #N)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if ! printf '%s' "$PR_BODY" | grep -qiE '(fixes|closes|resolves)[[:space:]]+#[0-9]+'; then
+            echo "::error::Pull Request must reference a claimed GitHub Issue (e.g. 'Fixes #12'). See CONTRIBUTING.md."
+            exit 1
+          fi
+          echo "Linked issue reference verified."
+
+      - name: Enforce 100% Pure Blood Policy (Zero Python / Zero Host Shims)
+        run: |
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          echo "Changed files:"
+          echo "$CHANGED"
+          FORBIDDEN=$(echo "$CHANGED" | grep -E '\.(py|pyw|ipynb|sh|bash|zsh|ps1|bat|rb|pl|rs|go)$' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "::error::Pure-Blood policy violation! Forbidden non-Blood script/shim files detected:"
+            echo "$FORBIDDEN"
+            echo "All host logic, tooling, benchmarks, and hardware profiles MUST be written in Blood (.blood). See CONTRIBUTING.md."
+            exit 1
+          fi
+          echo "Pure-Blood policy check passed (0 forbidden scripts/shims)."

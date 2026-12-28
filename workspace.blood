@@ -1,0 +1,27 @@
+Workspace {
+    members: [
+        "blood3d_rocm",
+        "blood3d_core",
+        "blood3d_daemon",
+        "blood3d_mcp",
+        "blood3d_cli",
+        "blood3d_rig",
+        "crates/pf_cuda",
+        "crates/pf_kernels",
+        "crates/pf_safetensors",
+        "crates/pf_tensor",
+        "crates/pf_clip_bpe",
+        "crates/pf_qwen3",
+        "crates/pf_vae_next",
+        "crates/pf_flux2",
+        "crates/blood_infer",
+        "crates/blood_vision",
+        "crates/blood_pixal3d",
+        "crates/blood_ultratex",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
